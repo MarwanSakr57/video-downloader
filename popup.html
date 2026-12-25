@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Downloader</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="card">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="" class="logo" width="28" height="28" />
+        <div class="brand-text">
+          <h1>Video Downloader</h1>
+          <p class="subtitle">Embedded media capture</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="refreshBtn" class="icon-btn" type="button" title="Re-scan page" aria-label="Re-scan page">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+        <button id="clearBtn" class="icon-btn" type="button" title="Clear detected list" aria-label="Clear detected list">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6" />
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+            <path d="M10 11v6M14 11v6" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="status-box" id="statusBox" data-state="scanning">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="statusText" class="status-text">Scanning current tab...</span>
+    </section>
+
+    <div id="filenameSection" class="field hidden">
+      <label for="filenameInput" class="label">Save name</label>
+      <div class="input-wrap">
+        <input
+          id="filenameInput"
+          type="text"
+          value="video"
+          placeholder="video"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+    </div>
+
+    <section id="mediaList" class="media-list" aria-label="Detected videos"></section>
+
+    <div id="emptyState" class="empty-state hidden">
+      <p class="empty-title">No videos detected yet</p>
+      <p class="empty-hint">Press <strong>Play</strong> on the embedded video (or refresh the tab) so the extension can catch the stream.</p>
+    </div>
+
+    <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+
+    <footer class="footer">
+      <span>MP4 · WebM · HLS</span>
+      <span>100% local</span>
+    </footer>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>
