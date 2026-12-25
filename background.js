@@ -1798,3 +1798,107 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     );
   }
 });
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcut (Alt+V): quick-download the active / top video on the tab
+// ---------------------------------------------------------------------------
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== "quick-download-video") return;
+  await ensureStateLoaded();
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id) return;
+
+  const list = (tabMedia[tab.id] || []).filter((m) => !m.drmProtected);
+  if (list.length === 0) {
+    chrome.action.setBadgeText({ tabId: tab.id, text: "0" }).catch(() => {});
+    setTimeout(() => updateBadge(tab.id), 1400);
+    return;
+  }
+
+  // Pick the most recently active video (matching NOW PLAYING), falling back to highest-ranked
+  const now = Date.now();
+  const recent = list.filter((m) => now - (m.lastActiveAt || m.detectedAt || 0) < 90000);
+  const item = (recent.length > 0 ? recent : list).reduce((best, cur) =>
+    (cur.lastActiveAt || cur.detectedAt || 0) > (best.lastActiveAt || best.detectedAt || 0) ? cur : best
+  );
+
+  const rawTitle = (tab.title || "")
+    .replace(/^\(\d+\)\s*/, "")
+    .replace(/\s*-\s*Google Drive$/i, "")
+    .replace(/\s*\|\s*Facebook$/i, "")
+    .trim();
+  const baseName = item.nameHint || (rawTitle && !/^(facebook|instagram|reddit|x|tiktok|snapchat)$/i.test(rawTitle) ? rawTitle : "video");
+
+  chrome.action.setBadgeText({ tabId: tab.id, text: "↓" }).catch(() => {});
+  setTimeout(() => updateBadge(tab.id), 1800);
+
+  if (item.kind === "HLS") {
+    const targetUrl = item.variants && item.variants[0] ? item.variants[0].url : item.url;
+    let sid = null;
+    try {
+      await ensureOffscreenDocument();
+      sid = await openHeaderSession(item.reqHeaders, [targetUrl]);
+      activeDownloads[item.id] = {
+        id: item.id, tabId: tab.id, filename: baseName,
+        status: "Fetching playlist...", percent: 0, done: 0, total: 0, error: "", sid,
+      };
+      broadcastDownloads();
+      chrome.runtime.sendMessage(
+        { type: "OFFSCREEN_START_HLS", id: item.id, url: targetUrl, filename: baseName, sid },
+        () => void chrome.runtime.lastError
+      );
+    } catch (_) {
+      if (sid) closeHeaderSession(sid);
+    }
+  } else if (item.kind === "DASH") {
+    const repId = item.variants && item.variants[0] ? item.variants[0].id : "";
+    let sid = null;
+    try {
+      await ensureOffscreenDocument();
+      sid = await openHeaderSession(item.reqHeaders, [item.url]);
+      activeDownloads[item.id] = {
+        id: item.id, tabId: tab.id, filename: baseName,
+        status: "Fetching DASH manifest...", percent: 0, done: 0, total: 0, error: "", sid,
+      };
+      broadcastDownloads();
+      chrome.runtime.sendMessage(
+        { type: "OFFSCREEN_START_DASH", id: item.id, url: item.url, repId, filename: baseName, sid },
+        () => void chrome.runtime.lastError
+      );
+    } catch (_) {
+      if (sid) closeHeaderSession(sid);
+    }
+  } else if (item.audioUrl) {
+    let sid = null;
+    try {
+      await ensureOffscreenDocument();
+      sid = await openHeaderSession(item.reqHeaders, [item.url, item.audioUrl]);
+      activeDownloads[item.id] = {
+        id: item.id, tabId: tab.id, filename: baseName,
+        status: "Downloading video & audio...", percent: 0, done: 0, total: 0, error: "", sid,
+      };
+      broadcastDownloads();
+      chrome.runtime.sendMessage(
+        { type: "OFFSCREEN_START_MUXED", id: item.id, videoUrl: item.url, audioUrl: item.audioUrl, filename: baseName, sid },
+        () => void chrome.runtime.lastError
+      );
+    } catch (_) {
+      if (sid) closeHeaderSession(sid);
+    }
+  } else {
+    const filename = sanitizeFilename(baseName, item.ext || "mp4");
+    const sid = await openHeaderSession(item.reqHeaders, [item.url]);
+    const rec = { sid, url: item.url, baseName, ext: item.ext || "mp4", tabId: tab.id, itemId: item.id };
+    startTrackedBrowserDownload(item.url, filename, async (downloadId, errMsg) => {
+      if (errMsg || !downloadId) {
+        if (/SERVER_(FORBIDDEN|UNAUTHORIZED)/i.test(errMsg || "")) {
+          await startDirectFallback(rec);
+          return;
+        }
+        await closeHeaderSession(sid);
+        return;
+      }
+      await trackDirectDownload(downloadId, rec);
+    });
+  }
+});

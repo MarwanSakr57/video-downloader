@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Detect and download non-DRM embedded videos (MP4, WebM, HLS) from the current tab.",
   "permissions": [
     "activeTab",
@@ -20,6 +20,15 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "commands": {
+    "quick-download-video": {
+      "suggested_key": {
+        "default": "Alt+V",
+        "mac": "Alt+V"
+      },
+      "description": "Quick-download the active video on the current tab"
+    }
   },
   "action": {
     "default_title": "Video Downloader",
