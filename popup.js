@@ -42,6 +42,12 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function formatSizeLabel(bytes, estimated) {
+  const txt = formatBytes(bytes);
+  if (!txt) return "";
+  return estimated ? `~${txt}` : txt;
+}
+
 function formatDuration(sec) {
   if (!sec || sec <= 0) return "";
   const h = Math.floor(sec / 3600);
@@ -192,10 +198,22 @@ function buildCopyText(item, chosenUrl, selectedVariant) {
         shellQuote(selectedVariant.audioUrl),
         "-c",
         "copy",
+        "-movflags",
+        "+faststart",
         shellQuote(out),
       ].join(" ");
     }
-    return ["ffmpeg", ...headerArgs, "-i", shellQuote(url), "-c", "copy", shellQuote(out)].join(" ");
+    return [
+      "ffmpeg",
+      ...headerArgs,
+      "-i",
+      shellQuote(url),
+      "-c",
+      "copy",
+      "-movflags",
+      "+faststart",
+      shellQuote(out),
+    ].join(" ");
   }
   return url;
 }
@@ -249,19 +267,27 @@ function renderList() {
     kindBadge.textContent = item.drmProtected ? "DRM" : item.kind;
     badges.appendChild(kindBadge);
 
-    const metaParts = [];
-    if (item.qualityLabel) metaParts.push(item.qualityLabel);
-    if (item.sizeBytes > 0) metaParts.push(formatBytes(item.sizeBytes));
-    if (item.durationSec > 0) metaParts.push(formatDuration(item.durationSec));
-    if (item.isMaster && item.variants.length > 0) {
-      metaParts.push(`${item.variants.length} qualities`);
-    } else if (item.segmentCount > 0) {
-      metaParts.push(`${item.segmentCount} chunks`);
-    }
-
     const meta = document.createElement("span");
     meta.className = "media-meta";
-    meta.textContent = metaParts.join(" · ") || "Stream";
+    const renderMeta = (sizeBytes, sizeEstimated) => {
+      const metaParts = [];
+      if (item.qualityLabel) metaParts.push(item.qualityLabel);
+      const sizeTxt = formatSizeLabel(sizeBytes, sizeEstimated);
+      if (sizeTxt) metaParts.push(sizeTxt);
+      if (item.durationSec > 0) metaParts.push(formatDuration(item.durationSec));
+      if (item.isMaster && item.variants.length > 0) {
+        metaParts.push(`${item.variants.length} qualities`);
+      } else if (item.segmentCount > 0) {
+        metaParts.push(`${item.segmentCount} chunks`);
+      }
+      meta.textContent = metaParts.join(" · ") || "Stream";
+    };
+    const initialVariant = item.kind === "HLS" && item.variants && item.variants.length > 0 ? item.variants[0] : null;
+    const initialSize = initialVariant && initialVariant.sizeBytes > 0 ? initialVariant.sizeBytes : item.sizeBytes;
+    const initialEst = initialVariant && initialVariant.sizeBytes > 0
+      ? Boolean(initialVariant.sizeEstimated)
+      : Boolean(item.sizeEstimated);
+    renderMeta(initialSize, initialEst);
     badges.appendChild(meta);
 
     top.appendChild(badges);
@@ -314,6 +340,15 @@ function renderList() {
 
       let selectedUrl = item.url;
       let selectedVariant = null;
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "dl-btn";
+
+      const updateDownloadBtnLabel = (sizeBytes, sizeEstimated) => {
+        if (item.drmProtected || item.kind === "DASH") return;
+        const sizeTxt = formatSizeLabel(sizeBytes, sizeEstimated);
+        dlBtn.textContent = sizeTxt ? `Download (${sizeTxt})` : "Download";
+      };
 
       if (item.kind === "HLS" && item.variants && item.variants.length > 0) {
         const select = document.createElement("select");
@@ -329,13 +364,29 @@ function renderList() {
         select.addEventListener("change", () => {
           selectedUrl = select.value;
           selectedVariant = item.variants.find((v) => v.url === selectedUrl) || null;
+          if (selectedVariant) {
+            renderMeta(selectedVariant.sizeBytes || 0, selectedVariant.sizeEstimated !== false);
+            updateDownloadBtnLabel(selectedVariant.sizeBytes || 0, selectedVariant.sizeEstimated !== false);
+            if (!selectedVariant.sizeSampled) {
+              const chosenUrl = selectedVariant.url;
+              chrome.runtime.sendMessage(
+                { type: "ESTIMATE_VARIANT_SIZE", tabId: activeTabId, itemId: item.id, variantUrl: chosenUrl },
+                (resp) => {
+                  void chrome.runtime.lastError;
+                  if (resp && resp.ok && resp.sizeBytes > 0 && selectedUrl === chosenUrl) {
+                    selectedVariant.sizeBytes = resp.sizeBytes;
+                    selectedVariant.sizeEstimated = resp.sizeEstimated;
+                    selectedVariant.sizeSampled = true;
+                    renderMeta(resp.sizeBytes, resp.sizeEstimated);
+                    updateDownloadBtnLabel(resp.sizeBytes, resp.sizeEstimated);
+                  }
+                }
+              );
+            }
+          }
         });
         controls.appendChild(select);
       }
-
-      const dlBtn = document.createElement("button");
-      dlBtn.type = "button";
-      dlBtn.className = "dl-btn";
 
       if (item.drmProtected) {
         dlBtn.textContent = "DRM Protected";
@@ -346,7 +397,7 @@ function renderList() {
           await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), dlBtn, "Copied!");
         });
       } else {
-        dlBtn.textContent = "Download";
+        updateDownloadBtnLabel(initialSize, initialEst);
         dlBtn.addEventListener("click", () => {
           setFeedback("");
           // Always honor the exact Save name shown in the input box
@@ -384,7 +435,7 @@ function renderList() {
               },
               (resp) => {
                 dlBtn.disabled = false;
-                dlBtn.textContent = "Download";
+                updateDownloadBtnLabel(initialSize, initialEst);
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                   setFeedback((resp && resp.error) || "Download failed.", "error");
                 } else if (resp.fallback) {
@@ -559,7 +610,8 @@ chrome.runtime.onMessage.addListener((msg) => {
     renderList();
   } else if (msg.type === "DOWNLOAD_FINISHED") {
     if (msg.ok) {
-      setFeedback(`Saved "${msg.filename}".`, "success");
+      const savedTxt = msg.savedBytes > 1024 ? ` (saved ${formatBytes(msg.savedBytes)} lossless)` : "";
+      setFeedback(`Saved "${msg.filename}"${savedTxt}.`, "success");
     } else if (msg.cancelled) {
       setFeedback("Download cancelled.", "warn");
     } else {

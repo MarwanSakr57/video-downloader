@@ -144,6 +144,33 @@ function pickBestVariantFromMaster(text, baseUrl) {
   return variants.length > 0 ? variants[0].url : "";
 }
 
+// Strip MPEG-TS null stuffing packets (PID 0x1FFF, ISO/IEC 13818-1).
+// These packets contain zero media data (pure CBR padding); removing them is 100%
+// bit-for-bit lossless for every video/audio codec and works in every player.
+function stripTsNullPackets(chunk) {
+  const len = chunk.byteLength;
+  if (len < 188 || len % 188 !== 0 || chunk[0] !== 0x47) {
+    return { data: chunk, saved: 0 };
+  }
+  let nullCount = 0;
+  for (let i = 0; i < len; i += 188) {
+    if (chunk[i] !== 0x47) return { data: chunk, saved: 0 }; // not aligned TS
+    const pid = ((chunk[i + 1] & 0x1f) << 8) | chunk[i + 2];
+    if (pid === 0x1fff) nullCount++;
+  }
+  if (nullCount === 0) return { data: chunk, saved: 0 };
+
+  const out = new Uint8Array(len - nullCount * 188);
+  let offset = 0;
+  for (let i = 0; i < len; i += 188) {
+    const pid = ((chunk[i + 1] & 0x1f) << 8) | chunk[i + 2];
+    if (pid === 0x1fff) continue;
+    out.set(chunk.subarray(i, i + 188), offset);
+    offset += 188;
+  }
+  return { data: out, saved: nullCount * 188 };
+}
+
 async function runHlsDownload(id, playlistUrl, filename, sid) {
   const controller = new AbortController();
   controllers.set(id, controller);
@@ -236,10 +263,19 @@ async function runHlsDownload(id, playlistUrl, filename, sid) {
       total,
     });
 
-    const parts = initBytes ? [initBytes, ...chunks] : chunks;
     const isMp4 = Boolean(initBytes) || /\.m4s(\?|$)/i.test(segments[0] || "") || /\.mp4(\?|$)/i.test(segments[0] || "");
     const mime = isMp4 ? "video/mp4" : "video/mp2t";
     const ext = isMp4 ? "mp4" : "ts";
+
+    let savedBytes = 0;
+    const processedChunks = isMp4
+      ? chunks
+      : chunks.map((c) => {
+          const r = stripTsNullPackets(c);
+          savedBytes += r.saved;
+          return r.data;
+        });
+    const parts = initBytes ? [initBytes, ...processedChunks] : processedChunks;
 
     const blob = new Blob(parts, { type: mime });
     const blobUrl = URL.createObjectURL(blob);
@@ -251,6 +287,7 @@ async function runHlsDownload(id, playlistUrl, filename, sid) {
       blobUrl,
       filename,
       ext,
+      savedBytes,
     });
   } catch (err) {
     const cancelled = signal.aborted || (err && err.name === "AbortError");

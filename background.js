@@ -328,11 +328,34 @@ function parseM3u8Text(text, baseUrl) {
 
   let durationSec = 0;
   let segmentCount = 0;
+  let totalByteRangeBytes = 0;
+  let allByteRange = true;
+  const segments = [];
+  let pendingDur = 0;
+  let pendingRangeBytes = 0;
+
   for (const line of lines) {
     if (line.startsWith("#EXTINF:")) {
       const val = parseFloat(line.slice(8).split(",")[0]);
-      if (!Number.isNaN(val) && val > 0) durationSec += val;
+      pendingDur = !Number.isNaN(val) && val > 0 ? val : 0;
+      durationSec += pendingDur;
       segmentCount++;
+    } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+      const m = line.slice(17).match(/^(\d+)/);
+      pendingRangeBytes = m ? Number(m[1]) || 0 : 0;
+    } else if (!line.startsWith("#")) {
+      let resolved = line;
+      try {
+        resolved = new URL(line, baseUrl).href;
+      } catch (_) {}
+      segments.push({ url: resolved, duration: pendingDur });
+      if (pendingRangeBytes > 0) {
+        totalByteRangeBytes += pendingRangeBytes;
+      } else {
+        allByteRange = false;
+      }
+      pendingDur = 0;
+      pendingRangeBytes = 0;
     }
   }
 
@@ -340,9 +363,104 @@ function parseM3u8Text(text, baseUrl) {
     isMaster: false,
     variants: [],
     durationSec: Math.round(durationSec),
+    exactDurationSec: durationSec,
     segmentCount,
+    segments,
+    exactBytes: allByteRange && segments.length > 0 ? totalByteRangeBytes : 0,
     drmProtected,
   };
+}
+
+async function headContentLength(url) {
+  try {
+    const res = await fetch(url, { method: "HEAD", credentials: "include" });
+    if (res.ok) {
+      const len = Number(res.headers.get("content-length")) || 0;
+      if (len > 0) return len;
+    }
+  } catch (_) {}
+  return 0;
+}
+
+// Estimate total bytes of a media playlist by (1) summing #EXT-X-BYTERANGE if present,
+// (2) sampling 3 evenly spaced segments via HEAD to measure actual VBR bytes/sec,
+// or (3) falling back to AVERAGE-BANDWIDTH / 0.85 * peak BANDWIDTH.
+async function estimateMediaPlaylistSize(info, bitrateHint, sid) {
+  if (info.exactBytes > 0) {
+    return { sizeBytes: info.exactBytes, sizeEstimated: false };
+  }
+
+  const segs = info.segments || [];
+  const totalDur = info.exactDurationSec || info.durationSec || 0;
+  if (segs.length > 0 && totalDur > 0) {
+    const indices = [...new Set([
+      Math.floor(segs.length * 0.2),
+      Math.floor(segs.length * 0.5),
+      Math.floor(segs.length * 0.8),
+    ])].filter((i) => i >= 0 && i < segs.length);
+
+    const sampleSegs = indices.map((i) => segs[i]);
+    if (sid) await addHeaderSessionHosts(sid, sampleSegs.map((s) => s.url));
+
+    const lengths = await Promise.all(sampleSegs.map((s) => headContentLength(s.url)));
+    let sampledBytes = 0;
+    let sampledDur = 0;
+    let sampledCount = 0;
+    for (let i = 0; i < sampleSegs.length; i++) {
+      if (lengths[i] > 0) {
+        sampledBytes += lengths[i];
+        sampledDur += sampleSegs[i].duration || 0;
+        sampledCount++;
+      }
+    }
+    if (sampledBytes > 0) {
+      const est = sampledDur > 0
+        ? Math.round((sampledBytes / sampledDur) * totalDur)
+        : Math.round((sampledBytes / sampledCount) * segs.length);
+      if (est > 0) return { sizeBytes: est, sizeEstimated: true };
+    }
+  }
+
+  if (bitrateHint > 0 && totalDur > 0) {
+    return { sizeBytes: Math.round((bitrateHint * totalDur) / 8), sizeEstimated: true };
+  }
+  return { sizeBytes: 0, sizeEstimated: true };
+}
+
+async function enrichDirectSize(tabId, itemId, url, reqHeaders) {
+  let sid = null;
+  try {
+    sid = await openHeaderSession(reqHeaders, [url]);
+    let sizeBytes = await headContentLength(url);
+    if (!sizeBytes) {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: { Range: "bytes=0-0" },
+        credentials: "include",
+      });
+      if (res.ok) {
+        const cr = res.headers.get("content-range") || "";
+        const m = cr.match(/\/(\d+)$/);
+        sizeBytes = m ? Number(m[1]) || 0 : Number(res.headers.get("content-length")) || 0;
+      }
+    }
+    if (!sizeBytes) return;
+
+    const list = tabMedia[tabId];
+    if (!list) return;
+    const target = list.find((m) => m.id === itemId);
+    if (!target || target.sizeBytes > 0) return;
+
+    target.sizeBytes = sizeBytes;
+    target.sizeEstimated = false;
+    sortTabMedia(tabId);
+    persistTabMedia();
+    broadcastMediaUpdate(tabId);
+  } catch (_) {
+    // Non-fatal: item remains downloadable without a pre-fetched size
+  } finally {
+    if (sid) closeHeaderSession(sid);
+  }
 }
 
 async function enrichHlsItem(tabId, itemId, url, reqHeaders) {
@@ -366,6 +484,43 @@ async function enrichHlsItem(tabId, itemId, url, reqHeaders) {
     target.durationSec = info.durationSec;
     target.segmentCount = info.segmentCount;
     target.drmProtected = info.drmProtected;
+
+    // Probe size accurately before downloading
+    if (info.isMaster && info.variants.length > 0) {
+      const top = info.variants[0];
+      await addHeaderSessionHosts(sid, [top.url]);
+      try {
+        const vRes = await fetch(top.url, { credentials: "include" });
+        if (vRes.ok) {
+          const vText = await vRes.text();
+          if (vText.includes("#EXTM3U")) {
+            const vInfo = parseM3u8Text(vText, top.url);
+            target.durationSec = vInfo.durationSec;
+            target.segmentCount = vInfo.segmentCount;
+            const topBitrate = top.avgBandwidth || (top.bandwidth ? Math.round(top.bandwidth * 0.85) : 0);
+            const est = await estimateMediaPlaylistSize(vInfo, topBitrate, sid);
+            top.sizeBytes = est.sizeBytes;
+            top.sizeEstimated = est.sizeEstimated;
+            top.sizeSampled = true;
+            target.sizeBytes = est.sizeBytes;
+            target.sizeEstimated = est.sizeEstimated;
+
+            // Populate instant bitrate-based estimates for all other variants using exact duration
+            const dur = vInfo.exactDurationSec || vInfo.durationSec || 0;
+            for (let i = 1; i < info.variants.length; i++) {
+              const v = info.variants[i];
+              const bps = v.avgBandwidth || (v.bandwidth ? Math.round(v.bandwidth * 0.85) : 0);
+              v.sizeBytes = bps > 0 && dur > 0 ? Math.round((bps * dur) / 8) : 0;
+              v.sizeEstimated = true;
+            }
+          }
+        }
+      } catch (_) {}
+    } else if (!info.isMaster) {
+      const est = await estimateMediaPlaylistSize(info, 0, sid);
+      target.sizeBytes = est.sizeBytes;
+      target.sizeEstimated = est.sizeEstimated;
+    }
 
     // If this is a master playlist, remove any duplicate child variant URLs already captured separately
     if (info.isMaster && info.variants.length > 0) {
@@ -470,6 +625,8 @@ async function addMediaItem(tabId, item) {
 
   if (item.kind === "HLS") {
     enrichHlsItem(tabId, item.id, item.url, item.reqHeaders);
+  } else if (item.kind !== "DASH" && (!item.sizeBytes || item.sizeBytes <= 0)) {
+    enrichDirectSize(tabId, item.id, item.url, item.reqHeaders);
   }
 }
 
@@ -1058,6 +1215,51 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "ESTIMATE_VARIANT_SIZE") {
+    (async () => {
+      await ensureStateLoaded();
+      const item = findMediaItem(msg.tabId, msg.itemId);
+      const variant = item && Array.isArray(item.variants)
+        ? item.variants.find((v) => v.url === msg.variantUrl)
+        : null;
+      if (!item || !variant) {
+        sendResponse({ ok: false });
+        return;
+      }
+      if (variant.sizeSampled) {
+        sendResponse({ ok: true, sizeBytes: variant.sizeBytes || 0, sizeEstimated: Boolean(variant.sizeEstimated) });
+        return;
+      }
+      let sid = null;
+      try {
+        sid = await openHeaderSession(item.reqHeaders, [variant.url]);
+        const res = await fetch(variant.url, { credentials: "include" });
+        if (!res.ok) {
+          sendResponse({ ok: false });
+          return;
+        }
+        const text = await res.text();
+        if (!text.includes("#EXTM3U")) {
+          sendResponse({ ok: false });
+          return;
+        }
+        const vInfo = parseM3u8Text(text, variant.url);
+        const bps = variant.avgBandwidth || (variant.bandwidth ? Math.round(variant.bandwidth * 0.85) : 0);
+        const est = await estimateMediaPlaylistSize(vInfo, bps, sid);
+        variant.sizeBytes = est.sizeBytes;
+        variant.sizeEstimated = est.sizeEstimated;
+        variant.sizeSampled = true;
+        persistTabMedia();
+        sendResponse({ ok: true, sizeBytes: est.sizeBytes, sizeEstimated: est.sizeEstimated });
+      } catch (_) {
+        sendResponse({ ok: false });
+      } finally {
+        if (sid) closeHeaderSession(sid);
+      }
+    })();
+    return true;
+  }
+
   if (msg.type === "HEADER_SESSION_ADD_HOSTS") {
     addHeaderSessionHosts(msg.sid, Array.isArray(msg.urls) ? msg.urls : []).then(
       () => sendResponse({ ok: true }),
@@ -1150,7 +1352,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     delete activeDownloads[msg.id];
     broadcastDownloads();
     chrome.runtime.sendMessage(
-      { type: "DOWNLOAD_FINISHED", id: msg.id, ok: true, filename: finalName },
+      { type: "DOWNLOAD_FINISHED", id: msg.id, ok: true, filename: finalName, savedBytes: msg.savedBytes || 0 },
       () => {
         void chrome.runtime.lastError;
       }
