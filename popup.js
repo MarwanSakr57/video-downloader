@@ -174,16 +174,28 @@ function scanDomVideosInFrame() {
     const cleanText = (s) =>
       String(s || "")
         .replace(/[\r\n\t]+/g, " ")
+        .replace(/\s*\.\.\.\s*see more$/i, "")
+        .replace(/\s*see more$/i, "")
         .replace(/\s+/g, " ")
         .trim();
 
-    const isUseful = (s) => {
-      if (!s || s.length < 4) return false;
-      if (/^(facebook|watch|reels?|play|pause|mute|unmute|video|like|comment|share|follow|\d+:\d+(\s*\/\s*\d+:\d+)?)$/i.test(s)) {
-        return false;
+    const isUiNoise = (s) => {
+      if (!s || s.length < 3) return true;
+      if (
+        /^(facebook|watch|reels?|play|pause|mute|unmute|video|like|comment|share|follow|following|join|sponsored|suggested for you|most relevant|all reactions:?|live|original audio|see more|see less|hide|more|close|back|next|previous|\d+\s*[smhdw]|\d+:\d+(\s*\/\s*\d+:\d+)?|\d+\s*(mins?|hrs?|hours?|days?|weeks?|views?|likes?|comments?|shares?))$/i.test(
+          s
+        )
+      ) {
+        return true;
       }
-      return true;
+      // Reject random opaque tokens with no spaces (e.g. CDN IDs or obfuscated timestamps)
+      if (!/\s/.test(s) && s.length >= 16 && /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s)) {
+        return true;
+      }
+      return false;
     };
+
+    const trimLabel = (s) => s.slice(0, 75).trim();
 
     // Walk up the DOM to find the enclosing post/article container (Facebook, X, Reddit, Instagram, etc.)
     let container = v.closest(
@@ -191,7 +203,7 @@ function scanDomVideosInFrame() {
     );
     if (!container) {
       let el = v.parentElement;
-      for (let depth = 0; depth < 7 && el; depth++) {
+      for (let depth = 0; depth < 8 && el; depth++) {
         if (el.innerText && el.innerText.trim().length > 12) {
           container = el;
           if (el.getBoundingClientRect().height > 260) break;
@@ -201,38 +213,69 @@ function scanDomVideosInFrame() {
     }
 
     if (container) {
-      // Reddit web component attribute
+      // Tier 1a: Explicit post caption / title selectors (beats group/poster headings)
       const redditTitle = cleanText(container.getAttribute && container.getAttribute("post-title"));
-      if (isUseful(redditTitle)) return redditTitle.slice(0, 80);
+      if (!isUiNoise(redditTitle)) return trimLabel(redditTitle);
 
-      const selectors = [
+      const captionSelectors = [
         '[data-ad-preview="message"]',
         '[data-ad-comet-preview="message"]',
         '[data-testid="post_message"]',
         '[data-testid="tweetText"]',
         '[slot="title"]',
-        'h1',
-        'h2',
-        'h3',
         'figcaption',
-        'span[dir="auto"]',
-        'div[dir="auto"]',
       ];
-      for (const sel of selectors) {
+      for (const sel of captionSelectors) {
         const nodes = container.querySelectorAll(sel);
         for (const n of nodes) {
           if (n.closest("video") || n.querySelector("video")) continue;
           const t = cleanText(n.textContent);
-          if (isUseful(t) && t.length >= 6) {
-            return t.slice(0, 80);
-          }
+          if (!isUiNoise(t) && t.length >= 5) return trimLabel(t);
+        }
+      }
+
+      // Tier 1b: Body caption text (div/span[dir="auto"] NOT inside headings, links, buttons, or comments)
+      const bodyNodes = container.querySelectorAll('div[dir="auto"], span[dir="auto"], p');
+      for (const n of bodyNodes) {
+        if (
+          n.closest("video") ||
+          n.querySelector("video") ||
+          n.closest("h1, h2, h3, h4, button, nav, a, [role='button'], [aria-label*='Comment' i]")
+        ) {
+          continue;
+        }
+        const t = cleanText(n.textContent);
+        // Require at least 2 words so we pick a real caption rather than a stray UI label
+        if (!isUiNoise(t) && t.length >= 8 && /\s/.test(t)) {
+          return trimLabel(t);
+        }
+      }
+
+      // Tier 2: Poster / author name (or group name as final fallback when the video has no caption)
+      const authorSelectors = [
+        '[data-testid="User-Name"]',
+        'h3 a[role="link"]',
+        'h4 a[role="link"]',
+        'strong a[role="link"]',
+        'h2 a[role="link"]',
+        'h1',
+        'h2',
+        'h3',
+        'strong',
+      ];
+      for (const sel of authorSelectors) {
+        const nodes = container.querySelectorAll(sel);
+        for (const n of nodes) {
+          if (n.closest("video") || n.closest("[aria-label*='Comment' i]")) continue;
+          const t = cleanText(n.textContent);
+          if (!isUiNoise(t)) return trimLabel(t);
         }
       }
     }
 
     for (const attr of [v.getAttribute("aria-label"), v.title]) {
       const t = cleanText(attr);
-      if (isUseful(t)) return t.slice(0, 80);
+      if (!isUiNoise(t)) return trimLabel(t);
     }
     return "";
   }

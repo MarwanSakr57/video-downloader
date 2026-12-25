@@ -61,13 +61,36 @@ function cleanUrlBase(url) {
   }
 }
 
+function isRandomCdnToken(name) {
+  if (!name || name.length < 3) return true;
+  if (/^(index|master|playlist|manifest|chunklist|video|media|videoplayback|download|hlsplaylist|dash_\d+|cmaf_\d+|clip|stream)$/i.test(name)) {
+    return true;
+  }
+  // Purely numeric / Facebook-style numeric IDs (e.g. 472819384_1029384756_n)
+  if (/^[\d_-]+n?$/i.test(name)) return true;
+  // UUIDs or long hex hashes
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name)) return true;
+  if (/^[0-9a-f]{16,}$/i.test(name)) return true;
+  // Long single-token base64 / opaque CDN hashes (e.g. Facebook AQNp8xK3mZ9vR2wL...)
+  if (!/\s/.test(name) && name.length >= 16) {
+    const wordSepCount = (name.match(/[-_]/g) || []).length;
+    const transitions = (name.match(/[a-z][A-Z]|[A-Z][0-9]|[0-9][A-Za-z]|[a-z][0-9]/g) || []).length;
+    if (transitions >= 5) return true;
+    if (wordSepCount === 0 && name.length >= 20) return true;
+  }
+  return false;
+}
+
 function guessNameFromUrl(url) {
   try {
     const u = new URL(url);
     const seg = u.pathname.split("/").filter(Boolean).pop() || "";
-    const decoded = decodeURIComponent(seg).replace(/\.(mp4|webm|mov|m4v|mkv|m3u8|mpd)$/i, "");
-    if (decoded && decoded.length > 2 && !/^(index|master|playlist|manifest|chunklist|video|media|videoplayback|download)$/i.test(decoded)) {
-      return decoded.replace(/[<>:"/\\|?*\x00-\x1F]/g, "").trim();
+    const decoded = decodeURIComponent(seg)
+      .replace(/\.(mp4|webm|mov|m4v|mkv|m3u8|mpd)$/i, "")
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
+      .trim();
+    if (!isRandomCdnToken(decoded)) {
+      return decoded;
     }
   } catch (_) {}
   return "";

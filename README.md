@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/MarwanSakr57/video-downloader/releases/latest">
-      <img src="https://img.shields.io/badge/Download-v1.3.0%20(.zip)-e11d48?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download Latest Release" />
+      <img src="https://img.shields.io/badge/Download-v1.3.1%20(.zip)-e11d48?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download Latest Release" />
     </a>
     <a href="https://marwansakr57.github.io/video-downloader/">
       <img src="https://img.shields.io/badge/Website-GitHub%20Pages-f97316?style=for-the-badge" alt="Website" />
@@ -21,7 +21,7 @@
 > [!TIP]
 > **New here?** No coding or store account needed — just download, unzip, and load.
 
-1. **[Download `video-downloader-v1.3.0.zip`](https://github.com/MarwanSakr57/video-downloader/releases/latest)** and **unzip** it into a folder you won't delete.
+1. **[Download `video-downloader-v1.3.1.zip`](https://github.com/MarwanSakr57/video-downloader/releases/latest)** and **unzip** it into a folder you won't delete.
 2. Open **`edge://extensions`** *(or `chrome://extensions` / `brave://extensions`)* and turn on **Developer mode**.
 3. Click **Load unpacked** and select the unzipped folder — **done!**
 
