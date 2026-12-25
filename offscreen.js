@@ -1,4 +1,5 @@
 const CONCURRENCY = 6;
+const FLUSH_BYTES = 32 * 1024 * 1024; // fold chunks into disk-backed Blob parts every ~32 MB
 const controllers = new Map(); // id -> AbortController
 
 function send(msg) {
@@ -208,14 +209,38 @@ async function runHlsDownload(id, playlistUrl, filename, sid) {
     await allowHosts(sid, [initMapUrl, ...segments]);
 
     const total = segments.length;
-    const chunks = new Array(total);
-    let initBytes = null;
+    const isMp4 = Boolean(initMapUrl) || /\.m4s(\?|$)/i.test(segments[0] || "") || /\.mp4(\?|$)/i.test(segments[0] || "");
+    const mime = isMp4 ? "video/mp4" : "video/mp2t";
+    const ext = isMp4 ? "mp4" : "ts";
+
+    const blobParts = [];
+    const readyChunks = new Map(); // idx -> Uint8Array (drained in order into disk-backed Blob parts)
+    let pending = [];
+    let pendingBytes = 0;
+    let flushCursor = 0;
+    let savedBytes = 0;
     let completed = 0;
     let nextIndex = 0;
     let lastReport = 0;
 
     if (initMapUrl) {
-      initBytes = await fetchBytesWithRetry(initMapUrl, signal);
+      const initBytes = await fetchBytesWithRetry(initMapUrl, signal);
+      blobParts.push(new Blob([initBytes]));
+    }
+
+    function drainInOrder() {
+      while (readyChunks.has(flushCursor)) {
+        const chunk = readyChunks.get(flushCursor);
+        readyChunks.delete(flushCursor);
+        flushCursor++;
+        pending.push(chunk);
+        pendingBytes += chunk.byteLength;
+        if (pendingBytes >= FLUSH_BYTES) {
+          blobParts.push(new Blob(pending));
+          pending = [];
+          pendingBytes = 0;
+        }
+      }
     }
 
     function reportProgress(force = false) {
@@ -240,7 +265,15 @@ async function runHlsDownload(id, playlistUrl, filename, sid) {
         if (signal.aborted) return;
         const idx = nextIndex++;
         if (idx >= total) return;
-        chunks[idx] = await fetchBytesWithRetry(segments[idx], signal);
+        const raw = await fetchBytesWithRetry(segments[idx], signal);
+        let data = raw;
+        if (!isMp4) {
+          const stripped = stripTsNullPackets(raw);
+          savedBytes += stripped.saved;
+          data = stripped.data;
+        }
+        readyChunks.set(idx, data);
+        drainInOrder();
         completed++;
         reportProgress(false);
       }
@@ -263,21 +296,13 @@ async function runHlsDownload(id, playlistUrl, filename, sid) {
       total,
     });
 
-    const isMp4 = Boolean(initBytes) || /\.m4s(\?|$)/i.test(segments[0] || "") || /\.mp4(\?|$)/i.test(segments[0] || "");
-    const mime = isMp4 ? "video/mp4" : "video/mp2t";
-    const ext = isMp4 ? "mp4" : "ts";
+    drainInOrder();
+    if (pending.length) {
+      blobParts.push(new Blob(pending));
+      pending = [];
+    }
 
-    let savedBytes = 0;
-    const processedChunks = isMp4
-      ? chunks
-      : chunks.map((c) => {
-          const r = stripTsNullPackets(c);
-          savedBytes += r.saved;
-          return r.data;
-        });
-    const parts = initBytes ? [initBytes, ...processedChunks] : processedChunks;
-
-    const blob = new Blob(parts, { type: mime });
+    const blob = new Blob(blobParts, { type: mime });
     const blobUrl = URL.createObjectURL(blob);
 
     send({
@@ -323,9 +348,6 @@ async function runDirectDownload(id, url, filename, ext, sid) {
       throw new Error("Server returned an HTML page instead of a video (login or permission check required).");
     }
     const reader = res.body.getReader();
-    // Fold chunks into Blob parts every ~32 MB so Chrome's blob storage can page large
-    // videos to disk instead of holding the whole file in this document's JS heap.
-    const FLUSH_BYTES = 32 * 1024 * 1024;
     const parts = [];
     let pending = [];
     let pendingBytes = 0;
@@ -376,35 +398,40 @@ async function runDirectDownload(id, url, filename, ext, sid) {
   }
 }
 
-async function fetchFullStreamWithProgress(url, signal, onBytes) {
+// Stream a response into a disk-backed Blob (flushing every ~32 MB) so multi-GB
+// video/audio streams never accumulate as giant Uint8Arrays in the JS heap.
+async function fetchBlobWithProgress(url, signal, onBytes) {
   const res = await fetch(url, { credentials: "include", signal });
   if (!res.ok) throw new HttpError(res.status, "media");
-  const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  const mime = (res.headers.get("content-type") || "video/mp4").split(";")[0].trim().toLowerCase();
   if (mime.startsWith("text/html")) {
     throw new Error("Server returned an HTML page instead of media.");
   }
   const total = Number(res.headers.get("content-length")) || 0;
   const reader = res.body.getReader();
-  const chunks = [];
+  const parts = [];
+  let pending = [];
+  let pendingBytes = 0;
   let received = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    pending.push(value);
+    pendingBytes += value.byteLength;
     received += value.byteLength;
+    if (pendingBytes >= FLUSH_BYTES) {
+      parts.push(new Blob(pending));
+      pending = [];
+      pendingBytes = 0;
+    }
     if (onBytes) onBytes(received, total);
   }
-  const out = new Uint8Array(received);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
+  if (pending.length) parts.push(new Blob(pending));
+  return new Blob(parts, { type: mime });
 }
 
 // Download separate video + audio MP4 streams (e.g. Facebook, Instagram, Reddit DASH)
-// in parallel, merge them losslessly in-browser via mp4mux.js, and save as a single MP4.
+// in parallel as disk-backed Blobs, merge them zero-copy via mp4mux.js, and save as ONE MP4.
 async function runMuxedMp4Download(id, videoUrl, audioUrl, filename, sid) {
   const controller = new AbortController();
   controllers.set(id, controller);
@@ -441,13 +468,13 @@ async function runMuxedMp4Download(id, videoUrl, audioUrl, filename, sid) {
       });
     };
 
-    const [videoBytes, audioBytes] = await Promise.all([
-      fetchFullStreamWithProgress(videoUrl, signal, (d, t) => {
+    const [videoBlob, audioBlob] = await Promise.all([
+      fetchBlobWithProgress(videoUrl, signal, (d, t) => {
         vDone = d;
         if (t > 0) vTotal = t;
         report();
       }),
-      fetchFullStreamWithProgress(audioUrl, signal, (d, t) => {
+      fetchBlobWithProgress(audioUrl, signal, (d, t) => {
         aDone = d;
         if (t > 0) aTotal = t;
         report();
@@ -468,15 +495,15 @@ async function runMuxedMp4Download(id, videoUrl, audioUrl, filename, sid) {
       total: vTotal + aTotal,
     });
 
-    let finalBytes = videoBytes;
-    if (audioBytes && audioBytes.byteLength > 0 && typeof muxMp4VideoAudio === "function") {
-      const muxed = muxMp4VideoAudio(videoBytes, audioBytes);
-      if (muxed && muxed.byteLength > 0) {
-        finalBytes = muxed;
+    let finalBlob = videoBlob;
+    if (audioBlob && audioBlob.size > 0 && typeof muxMp4Blobs === "function") {
+      const muxed = await muxMp4Blobs(videoBlob, audioBlob);
+      if (muxed && muxed.size > 0) {
+        finalBlob = muxed;
       }
     }
 
-    const blobUrl = URL.createObjectURL(new Blob([finalBytes], { type: "video/mp4" }));
+    const blobUrl = URL.createObjectURL(finalBlob);
     send({ type: "OFFSCREEN_COMPLETE", id, sid, blobUrl, filename, ext: "mp4" });
   } catch (err) {
     const cancelled = signal.aborted || (err && err.name === "AbortError");

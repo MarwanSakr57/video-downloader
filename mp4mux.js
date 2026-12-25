@@ -347,5 +347,204 @@
     }
   }
 
+  async function readBlobRange(blob, start, end) {
+    return new Uint8Array(await blob.slice(start, end).arrayBuffer());
+  }
+
+  // Scan top-level ISO-BMFF boxes from a Blob by reading only 8-16 byte headers,
+  // skipping straight over multi-GB mdat payloads without loading them into RAM.
+  async function parseTopLevelBoxesFromBlob(blob) {
+    const boxes = [];
+    const total = blob.size;
+    let pos = 0;
+    while (pos + 8 <= total) {
+      const hdr = await readBlobRange(blob, pos, Math.min(pos + 16, total));
+      if (hdr.byteLength < 8) break;
+      let size = readU32(hdr, 0);
+      const type = readType(hdr, 4);
+      let headerSize = 8;
+      if (size === 1) {
+        if (hdr.byteLength < 16) break;
+        size = readU64(hdr, 8);
+        headerSize = 16;
+      } else if (size === 0) {
+        size = total - pos;
+      }
+      if (size < headerSize || pos + size > total) break;
+      boxes.push({
+        type,
+        start: pos,
+        end: pos + size,
+        headerSize,
+        dataStart: pos + headerSize,
+        size,
+      });
+      pos += size;
+    }
+    return boxes;
+  }
+
+  async function muxStandardMp4Blobs(vBlob, vTop, aBlob, aTop) {
+    const vFtyp = vTop.find((b) => b.type === "ftyp");
+    const vMoov = vTop.find((b) => b.type === "moov");
+    const aMoov = aTop.find((b) => b.type === "moov");
+    const vMdat = vTop.find((b) => b.type === "mdat");
+    const aMdat = aTop.find((b) => b.type === "mdat");
+    if (!vFtyp || !vMoov || !aMoov || !vMdat || !aMdat) return null;
+
+    const [ftyp, vMoovBuf, aMoovBuf] = await Promise.all([
+      readBlobRange(vBlob, vFtyp.start, vFtyp.end),
+      readBlobRange(vBlob, vMoov.start, vMoov.end),
+      readBlobRange(aBlob, aMoov.start, aMoov.end),
+    ]);
+
+    const vMoovKids = parseBoxes(vMoovBuf, vMoov.headerSize, vMoovBuf.byteLength);
+    const aMoovKids = parseBoxes(aMoovBuf, aMoov.headerSize, aMoovBuf.byteLength);
+    const vMvhdBox = vMoovKids.find((b) => b.type === "mvhd");
+    const aMvhdBox = aMoovKids.find((b) => b.type === "mvhd");
+    const vTrakBox = vMoovKids.find((b) => b.type === "trak");
+    const aTrakBox = aMoovKids.find((b) => b.type === "trak");
+    if (!vMvhdBox || !vTrakBox || !aTrakBox) return null;
+
+    const mvhd = cloneSlice(vMoovBuf, vMvhdBox.start, vMvhdBox.end);
+    const aDur = aMvhdBox ? readMvhdDurationSec(cloneSlice(aMoovBuf, aMvhdBox.start, aMvhdBox.end)).sec : 0;
+    patchMvhd(mvhd, 3, aDur);
+
+    const vTrak = cloneSlice(vMoovBuf, vTrakBox.start, vTrakBox.end);
+    patchTrackIdInTrak(vTrak, 1);
+    const aTrak = cloneSlice(aMoovBuf, aTrakBox.start, aTrakBox.end);
+    patchTrackIdInTrak(aTrak, 2);
+
+    const moovSize = 8 + mvhd.byteLength + vTrak.byteLength + aTrak.byteLength;
+    const newVMdatStart = ftyp.byteLength + moovSize;
+    const newAMdatStart = newVMdatStart + vMdat.size;
+
+    const vDelta = (newVMdatStart + vMdat.headerSize) - vMdat.dataStart;
+    const aDelta = (newAMdatStart + aMdat.headerSize) - aMdat.dataStart;
+    shiftChunkOffsets(vTrak, vDelta);
+    shiftChunkOffsets(aTrak, aDelta);
+
+    const combinedMoov = makeBox("moov", [mvhd, vTrak, aTrak]);
+    // Zero-copy assembly: mdat payloads stay in disk-backed Blob storage
+    return new Blob(
+      [
+        ftyp,
+        combinedMoov,
+        vBlob.slice(vMdat.start, vMdat.end),
+        aBlob.slice(aMdat.start, aMdat.end),
+      ],
+      { type: "video/mp4" }
+    );
+  }
+
+  async function muxFragmentedMp4Blobs(vBlob, vTop, aBlob, aTop) {
+    const vFtyp = vTop.find((b) => b.type === "ftyp");
+    const vMoov = vTop.find((b) => b.type === "moov");
+    const aMoov = aTop.find((b) => b.type === "moov");
+    if (!vFtyp || !vMoov || !aMoov) return null;
+
+    const [ftyp, vMoovBuf, aMoovBuf] = await Promise.all([
+      readBlobRange(vBlob, vFtyp.start, vFtyp.end),
+      readBlobRange(vBlob, vMoov.start, vMoov.end),
+      readBlobRange(aBlob, aMoov.start, aMoov.end),
+    ]);
+
+    const vMoovKids = parseBoxes(vMoovBuf, vMoov.headerSize, vMoovBuf.byteLength);
+    const aMoovKids = parseBoxes(aMoovBuf, aMoov.headerSize, aMoovBuf.byteLength);
+    const vMvhdBox = vMoovKids.find((b) => b.type === "mvhd");
+    const aMvhdBox = aMoovKids.find((b) => b.type === "mvhd");
+    const vTrakBox = vMoovKids.find((b) => b.type === "trak");
+    const aTrakBox = aMoovKids.find((b) => b.type === "trak");
+    if (!vMvhdBox || !vTrakBox || !aTrakBox) return null;
+
+    const mvhd = cloneSlice(vMoovBuf, vMvhdBox.start, vMvhdBox.end);
+    const aDur = aMvhdBox ? readMvhdDurationSec(cloneSlice(aMoovBuf, aMvhdBox.start, aMvhdBox.end)).sec : 0;
+    patchMvhd(mvhd, 3, aDur);
+
+    const vTrak = cloneSlice(vMoovBuf, vTrakBox.start, vTrakBox.end);
+    patchTrackIdInTrak(vTrak, 1);
+    const aTrak = cloneSlice(aMoovBuf, aTrakBox.start, aTrakBox.end);
+    patchTrackIdInTrak(aTrak, 2);
+
+    const mvexChildren = [];
+    const vMvex = vMoovKids.find((b) => b.type === "mvex");
+    const aMvex = aMoovKids.find((b) => b.type === "mvex");
+    if (vMvex) {
+      for (const k of parseBoxes(vMoovBuf, vMvex.dataStart, vMvex.end)) {
+        const c = cloneSlice(vMoovBuf, k.start, k.end);
+        if (k.type === "trex") patchTrackIdInTrex(c, 1);
+        mvexChildren.push(c);
+      }
+    }
+    if (aMvex) {
+      for (const k of parseBoxes(aMoovBuf, aMvex.dataStart, aMvex.end)) {
+        if (k.type === "trex") {
+          const c = cloneSlice(aMoovBuf, k.start, k.end);
+          patchTrackIdInTrex(c, 2);
+          mvexChildren.push(c);
+        }
+      }
+    }
+
+    const moovParts = [mvhd, vTrak, aTrak];
+    if (mvexChildren.length) moovParts.push(makeBox("mvex", mvexChildren));
+    const combinedMoov = makeBox("moov", moovParts);
+
+    const outParts = [ftyp, combinedMoov];
+    let seq = 1;
+
+    const collectPairs = (top) => {
+      const pairs = [];
+      for (let i = 0; i < top.length; i++) {
+        if (top[i].type === "moof" && i + 1 < top.length && top[i + 1].type === "mdat") {
+          pairs.push({ moof: top[i], mdat: top[i + 1] });
+          i++;
+        }
+      }
+      return pairs;
+    };
+
+    const vPairs = collectPairs(vTop);
+    const aPairs = collectPairs(aTop);
+    const maxLen = Math.max(vPairs.length, aPairs.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < vPairs.length) {
+        const moofBuf = await readBlobRange(vBlob, vPairs[i].moof.start, vPairs[i].moof.end);
+        patchTrackIdInMoof(moofBuf, 1, seq++);
+        outParts.push(moofBuf, vBlob.slice(vPairs[i].mdat.start, vPairs[i].mdat.end));
+      }
+      if (i < aPairs.length) {
+        const moofBuf = await readBlobRange(aBlob, aPairs[i].moof.start, aPairs[i].moof.end);
+        patchTrackIdInMoof(moofBuf, 2, seq++);
+        outParts.push(moofBuf, aBlob.slice(aPairs[i].mdat.start, aPairs[i].mdat.end));
+      }
+    }
+
+    return new Blob(outParts, { type: "video/mp4" });
+  }
+
+  async function muxMp4Blobs(videoBlob, audioBlob) {
+    try {
+      const [vTop, aTop] = await Promise.all([
+        parseTopLevelBoxesFromBlob(videoBlob),
+        parseTopLevelBoxesFromBlob(audioBlob),
+      ]);
+      const vHasMoof = vTop.some((b) => b.type === "moof");
+      const aHasMoof = aTop.some((b) => b.type === "moof");
+
+      if (vHasMoof && aHasMoof) {
+        return await muxFragmentedMp4Blobs(videoBlob, vTop, audioBlob, aTop);
+      }
+      if (!vHasMoof && !aHasMoof) {
+        return await muxStandardMp4Blobs(videoBlob, vTop, audioBlob, aTop);
+      }
+      return null;
+    } catch (err) {
+      console.warn("[video-downloader] Blob MP4 mux failed:", err);
+      return null;
+    }
+  }
+
   global.muxMp4VideoAudio = muxMp4VideoAudio;
+  global.muxMp4Blobs = muxMp4Blobs;
 })(typeof self !== "undefined" ? self : window);
