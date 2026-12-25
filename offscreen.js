@@ -1,0 +1,225 @@
+const CONCURRENCY = 6;
+const controllers = new Map(); // id -> AbortController
+
+function send(msg) {
+  chrome.runtime.sendMessage(msg, () => {
+    void chrome.runtime.lastError;
+  });
+}
+
+function resolveUrl(rel, base) {
+  try {
+    return new URL(rel, base).href;
+  } catch (_) {
+    return rel;
+  }
+}
+
+async function fetchText(url, signal) {
+  const res = await fetch(url, { credentials: "include", signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching playlist`);
+  return await res.text();
+}
+
+async function fetchBytesWithRetry(url, signal, retries = 1) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, { credentials: "include", signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return new Uint8Array(await res.arrayBuffer());
+    } catch (err) {
+      if (signal.aborted || attempt === retries) throw err;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+}
+
+function parseMediaPlaylist(text, baseUrl) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let initMapUrl = "";
+  const segments = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (line.startsWith("#EXT-X-KEY") && !/METHOD=NONE/i.test(line)) {
+      if (/SAMPLE-AES|widevine|playready|skd:\/\//i.test(line)) {
+        throw new Error("DRM-protected stream cannot be downloaded.");
+      }
+      throw new Error("Encrypted HLS stream — try copying the ffmpeg command instead.");
+    }
+
+    if (line.startsWith("#EXT-X-MAP:")) {
+      const m = line.match(/URI="([^"]+)"/i);
+      if (m && m[1]) initMapUrl = resolveUrl(m[1], baseUrl);
+      continue;
+    }
+
+    if (!line.startsWith("#")) {
+      segments.push(resolveUrl(line, baseUrl));
+    }
+  }
+
+  return { initMapUrl, segments };
+}
+
+function pickBestVariantFromMaster(text, baseUrl) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const variants = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue;
+    const attrs = lines[i];
+    let nextUrl = "";
+    for (let j = i + 1; j < lines.length; j++) {
+      if (!lines[j].startsWith("#")) {
+        nextUrl = lines[j];
+        break;
+      }
+    }
+    if (!nextUrl) continue;
+    const resMatch = attrs.match(/RESOLUTION=(\d+)x(\d+)/i);
+    const bwMatch = attrs.match(/BANDWIDTH=(\d+)/i);
+    variants.push({
+      url: resolveUrl(nextUrl, baseUrl),
+      height: resMatch ? Number(resMatch[2]) : 0,
+      bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
+    });
+  }
+
+  variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+  return variants.length > 0 ? variants[0].url : "";
+}
+
+async function runHlsDownload(id, playlistUrl, filename) {
+  const controller = new AbortController();
+  controllers.set(id, controller);
+  const { signal } = controller;
+
+  try {
+    send({
+      type: "OFFSCREEN_PROGRESS",
+      id,
+      status: "Fetching playlist...",
+      percent: 0,
+      done: 0,
+      total: 0,
+    });
+
+    let activeUrl = playlistUrl;
+    let text = await fetchText(activeUrl, signal);
+    if (!text.includes("#EXTM3U")) {
+      throw new Error("Invalid HLS playlist response.");
+    }
+
+    // If this is a master playlist, resolve the highest-quality media playlist
+    if (text.includes("#EXT-X-STREAM-INF")) {
+      const bestUrl = pickBestVariantFromMaster(text, activeUrl);
+      if (!bestUrl) throw new Error("No playable variants found in playlist.");
+      activeUrl = bestUrl;
+      text = await fetchText(activeUrl, signal);
+    }
+
+    const { initMapUrl, segments } = parseMediaPlaylist(text, activeUrl);
+    if (segments.length === 0) {
+      throw new Error("No video segments found in playlist.");
+    }
+
+    const total = segments.length;
+    const chunks = new Array(total);
+    let initBytes = null;
+    let completed = 0;
+    let nextIndex = 0;
+    let lastReport = 0;
+
+    if (initMapUrl) {
+      initBytes = await fetchBytesWithRetry(initMapUrl, signal);
+    }
+
+    function reportProgress(force = false) {
+      const now = Date.now();
+      if (!force && now - lastReport < 120) return;
+      lastReport = now;
+      const percent = Math.min(99, Math.round((completed / total) * 100));
+      send({
+        type: "OFFSCREEN_PROGRESS",
+        id,
+        status: `Downloading ${completed}/${total} chunks (${percent}%)`,
+        percent,
+        done: completed,
+        total,
+      });
+    }
+
+    reportProgress(true);
+
+    async function worker() {
+      while (true) {
+        if (signal.aborted) return;
+        const idx = nextIndex++;
+        if (idx >= total) return;
+        chunks[idx] = await fetchBytesWithRetry(segments[idx], signal);
+        completed++;
+        reportProgress(false);
+      }
+    }
+
+    const workerCount = Math.min(CONCURRENCY, total);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (signal.aborted) {
+      send({ type: "OFFSCREEN_FAILED", id, cancelled: true, error: "Cancelled" });
+      return;
+    }
+
+    send({
+      type: "OFFSCREEN_PROGRESS",
+      id,
+      status: "Stitching video...",
+      percent: 99,
+      done: total,
+      total,
+    });
+
+    const parts = initBytes ? [initBytes, ...chunks] : chunks;
+    const isMp4 = Boolean(initBytes) || /\.m4s(\?|$)/i.test(segments[0] || "") || /\.mp4(\?|$)/i.test(segments[0] || "");
+    const mime = isMp4 ? "video/mp4" : "video/mp2t";
+    const ext = isMp4 ? "mp4" : "ts";
+
+    const blob = new Blob(parts, { type: mime });
+    const blobUrl = URL.createObjectURL(blob);
+
+    send({
+      type: "OFFSCREEN_COMPLETE",
+      id,
+      blobUrl,
+      filename,
+      ext,
+    });
+  } catch (err) {
+    const cancelled = signal.aborted || (err && err.name === "AbortError");
+    send({
+      type: "OFFSCREEN_FAILED",
+      id,
+      cancelled,
+      error: cancelled ? "Cancelled" : (err && err.message ? err.message : String(err)),
+    });
+  } finally {
+    controllers.delete(id);
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || !msg.type) return;
+
+  if (msg.type === "OFFSCREEN_START_HLS") {
+    runHlsDownload(msg.id, msg.url, msg.filename);
+  } else if (msg.type === "OFFSCREEN_CANCEL_HLS") {
+    const ctrl = controllers.get(msg.id);
+    if (ctrl) ctrl.abort();
+  } else if (msg.type === "OFFSCREEN_REVOKE_URL" && msg.blobUrl) {
+    try {
+      URL.revokeObjectURL(msg.blobUrl);
+    } catch (_) {}
+  }
+});
