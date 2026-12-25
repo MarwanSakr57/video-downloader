@@ -14,11 +14,13 @@ assert.ok(manifest.version && /^\d+\.\d+\.\d+$/.test(manifest.version), "valid s
 assert.ok(fs.existsSync(path.join(ROOT, manifest.background.service_worker)), "service worker exists");
 assert.ok(fs.existsSync(path.join(ROOT, manifest.action.default_popup)), "popup exists");
 
-// 2. Load mp4mux.js in a clean VM sandbox
-const sandbox = { console };
-sandbox.self = sandbox;
-vm.runInNewContext(fs.readFileSync(path.join(ROOT, "mp4mux.js"), "utf8"), sandbox);
-const { muxMp4VideoAudio } = sandbox;
+// 2. Load mp4mux.js in the current realm so Uint8Array instanceof checks match
+const prev = globalThis.self;
+globalThis.self = globalThis;
+vm.runInThisContext(fs.readFileSync(path.join(ROOT, "mp4mux.js"), "utf8"));
+if (prev === undefined) delete globalThis.self;
+else globalThis.self = prev;
+const { muxMp4VideoAudio } = globalThis;
 assert.equal(typeof muxMp4VideoAudio, "function", "muxMp4VideoAudio exported");
 
 function box(type, payload) {
