@@ -530,7 +530,10 @@ function renderList() {
       }
       meta.textContent = metaParts.join(" · ") || "Stream";
     };
-    const initialVariant = item.kind === "HLS" && item.variants && item.variants.length > 0 ? item.variants[0] : null;
+    const initialVariant =
+      (item.kind === "HLS" || item.kind === "DASH") && item.variants && item.variants.length > 0
+        ? item.variants[0]
+        : null;
     const initialSize = initialVariant && initialVariant.sizeBytes > 0 ? initialVariant.sizeBytes : item.sizeBytes;
     const initialEst = initialVariant && initialVariant.sizeBytes > 0
       ? Boolean(initialVariant.sizeEstimated)
@@ -597,12 +600,12 @@ function renderList() {
       dlBtn.className = "dl-btn";
 
       const updateDownloadBtnLabel = (sizeBytes, sizeEstimated) => {
-        if (item.drmProtected || item.kind === "DASH") return;
+        if (item.drmProtected) return;
         const sizeTxt = formatSizeLabel(sizeBytes, sizeEstimated);
         dlBtn.textContent = sizeTxt ? `Download (${sizeTxt})` : "Download";
       };
 
-      if (item.kind === "HLS" && item.variants && item.variants.length > 0) {
+      if ((item.kind === "HLS" || item.kind === "DASH") && item.variants && item.variants.length > 0) {
         const select = document.createElement("select");
         select.className = "quality-select";
         for (const v of item.variants) {
@@ -619,7 +622,7 @@ function renderList() {
           if (selectedVariant) {
             renderMeta(selectedVariant.sizeBytes || 0, selectedVariant.sizeEstimated !== false);
             updateDownloadBtnLabel(selectedVariant.sizeBytes || 0, selectedVariant.sizeEstimated !== false);
-            if (!selectedVariant.sizeSampled) {
+            if (item.kind === "HLS" && !selectedVariant.sizeSampled) {
               const chosenUrl = selectedVariant.url;
               chrome.runtime.sendMessage(
                 { type: "ESTIMATE_VARIANT_SIZE", tabId: activeTabId, itemId: item.id, variantUrl: chosenUrl },
@@ -642,9 +645,6 @@ function renderList() {
 
       if (item.drmProtected) {
         dlBtn.textContent = "DRM Protected";
-        dlBtn.disabled = true;
-      } else if (item.kind === "DASH") {
-        dlBtn.textContent = "DASH Stream";
         dlBtn.disabled = true;
       } else {
         updateDownloadBtnLabel(initialSize, initialEst);
@@ -673,6 +673,25 @@ function renderList() {
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                   setFeedback(
                     (resp && resp.error) || "Could not start HLS download.",
+                    "error"
+                  );
+                }
+              }
+            );
+          } else if (item.kind === "DASH") {
+            chrome.runtime.sendMessage(
+              {
+                type: "DOWNLOAD_DASH",
+                itemId: item.id,
+                tabId: activeTabId,
+                url: item.url,
+                repId: selectedVariant ? selectedVariant.id : "",
+                filename: finalBase,
+              },
+              (resp) => {
+                if (chrome.runtime.lastError || !resp || !resp.ok) {
+                  setFeedback(
+                    (resp && resp.error) || "Could not start DASH download.",
                     "error"
                   );
                 }

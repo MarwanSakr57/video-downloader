@@ -807,9 +807,111 @@ async function addMediaItem(tabId, item) {
   updateBadge(tabId);
   broadcastMediaUpdate(tabId);
 
+function parseIsoDurationSecBg(iso) {
+  if (!iso || typeof iso !== "string") return 0;
+  const m = iso.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/i);
+  if (!m) return 0;
+  return (
+    (Number(m[1]) || 0) * 86400 +
+    (Number(m[2]) || 0) * 3600 +
+    (Number(m[3]) || 0) * 60 +
+    (parseFloat(m[4]) || 0)
+  );
+}
+
+function parseMpdSummary(xmlText) {
+  const lower = xmlText.toLowerCase();
+  const drmProtected =
+    lower.includes("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") ||
+    lower.includes("9a04f079-9840-4286-ab92-e65be0885f95");
+
+  const durM = xmlText.match(/mediaPresentationDuration="([^"]+)"/i);
+  const durationSec = durM ? Math.round(parseIsoDurationSecBg(durM[1])) : 0;
+
+  const variants = [];
+  let maxAudioBw = 0;
+  const repRe = /<Representation\b([^>]*)>/gi;
+  let m;
+  while ((m = repRe.exec(xmlText)) !== null) {
+    const attrs = m[1];
+    const id = (attrs.match(/\bid="([^"]+)"/i) || [])[1] || "";
+    const bw = Number((attrs.match(/\bbandwidth="(\d+)"/i) || [])[1]) || 0;
+    const height = Number((attrs.match(/\bheight="(\d+)"/i) || [])[1]) || 0;
+    const width = Number((attrs.match(/\bwidth="(\d+)"/i) || [])[1]) || 0;
+    const mime = ((attrs.match(/\bmimeType="([^"]+)"/i) || [])[1] || "").toLowerCase();
+    const isAudio = mime.startsWith("audio/") || (!height && !width && !mime.startsWith("video/"));
+    if (isAudio) {
+      if (bw > maxAudioBw) maxAudioBw = bw;
+      continue;
+    }
+    const resPart = height ? `${height}p` : "";
+    const bwPart = formatBitrate(bw);
+    const label = [resPart, bwPart].filter(Boolean).join(" · ") || `Track ${variants.length + 1}`;
+    variants.push({
+      id,
+      url: id, // repId selected in dropdown
+      label,
+      width,
+      height,
+      pixels: width * height,
+      bandwidth: bw,
+      sizeBytes: 0,
+      sizeEstimated: true,
+    });
+  }
+
+  variants.sort((a, b) => (b.height - a.height) || (b.pixels - a.pixels) || (b.bandwidth - a.bandwidth));
+  for (const v of variants) {
+    const totalBw = (v.bandwidth || 0) + maxAudioBw;
+    if (totalBw > 0 && durationSec > 0) {
+      v.sizeBytes = Math.round((totalBw * durationSec) / 8);
+    }
+  }
+
+  return {
+    drmProtected,
+    durationSec,
+    variants,
+    sizeBytes: variants[0] ? variants[0].sizeBytes : 0,
+    sizeEstimated: true,
+  };
+}
+
+async function enrichDashItem(tabId, itemId, url, reqHeaders) {
+  let sid = null;
+  try {
+    sid = await openHeaderSession(reqHeaders, [url]);
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) return;
+    const text = await res.text();
+    if (!text.includes("<MPD")) return;
+
+    const info = parseMpdSummary(text);
+    const list = tabMedia[tabId];
+    if (!list) return;
+    const target = list.find((m) => m.id === itemId);
+    if (!target) return;
+
+    target.drmProtected = info.drmProtected;
+    target.durationSec = info.durationSec;
+    target.variants = info.variants;
+    target.isMaster = info.variants.length > 0;
+    target.sizeBytes = info.sizeBytes;
+    target.sizeEstimated = info.sizeEstimated;
+    sortTabMedia(tabId);
+    persistTabMedia();
+    broadcastMediaUpdate(tabId);
+  } catch (_) {
+  } finally {
+    if (sid) closeHeaderSession(sid);
+  }
+}
+
   if (item.kind === "HLS") {
     enrichHlsItem(tabId, item.id, item.url, item.reqHeaders);
-  } else if (item.kind !== "DASH" && (!item.sizeBytes || item.sizeBytes <= 0)) {
+  } else if (item.kind === "DASH") {
+    enrichDashItem(tabId, item.id, item.url, item.reqHeaders);
+  } else if (!item.sizeBytes || item.sizeBytes <= 0) {
     enrichDirectSize(tabId, item.id, item.url, item.reqHeaders);
   }
 }
@@ -1535,6 +1637,48 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       () => sendResponse({ ok: true }),
       () => sendResponse({ ok: false })
     );
+    return true;
+  }
+
+  if (msg.type === "DOWNLOAD_DASH") {
+    (async () => {
+      let sid = null;
+      try {
+        await ensureStateLoaded();
+        await ensureOffscreenDocument();
+        const item = findMediaItem(msg.tabId, msg.itemId);
+        sid = await openHeaderSession(item && item.reqHeaders, [msg.url]);
+        const downloadId = msg.itemId || `dash-${Date.now()}`;
+        activeDownloads[downloadId] = {
+          id: downloadId,
+          tabId: msg.tabId,
+          filename: msg.filename || "video",
+          status: "Fetching DASH manifest...",
+          percent: 0,
+          done: 0,
+          total: 0,
+          error: "",
+          sid,
+        };
+        broadcastDownloads();
+
+        chrome.runtime.sendMessage(
+          {
+            type: "OFFSCREEN_START_DASH",
+            id: downloadId,
+            url: msg.url,
+            repId: msg.repId || "",
+            filename: msg.filename || "video",
+            sid,
+          },
+          () => void chrome.runtime.lastError
+        );
+        sendResponse({ ok: true, id: downloadId });
+      } catch (err) {
+        if (sid) closeHeaderSession(sid);
+        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    })();
     return true;
   }
 
