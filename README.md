@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/MarwanSakr57/video-downloader/releases/latest">
-      <img src="https://img.shields.io/badge/Download-v1.1.0%20(.zip)-e11d48?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download Latest Release" />
+      <img src="https://img.shields.io/badge/Download-v1.2.0%20(.zip)-e11d48?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download Latest Release" />
     </a>
     <a href="https://marwansakr57.github.io/video-downloader/">
       <img src="https://img.shields.io/badge/Website-GitHub%20Pages-f97316?style=for-the-badge" alt="Website" />
@@ -21,7 +21,7 @@
 > [!TIP]
 > **New here?** No coding or store account needed — just download, unzip, and load.
 
-1. **[Download `video-downloader-v1.1.0.zip`](https://github.com/MarwanSakr57/video-downloader/releases/latest)** and **unzip** it into a folder you won't delete.
+1. **[Download `video-downloader-v1.2.0.zip`](https://github.com/MarwanSakr57/video-downloader/releases/latest)** and **unzip** it into a folder you won't delete.
 2. Open **`edge://extensions`** *(or `chrome://extensions` / `brave://extensions`)* and turn on **Developer mode**.
 3. Click **Load unpacked** and select the unzipped folder — **done!**
 
@@ -33,6 +33,6 @@
 - **Works on Embed-Only CDNs (No 403 Errors)** — Captures the embed player's `Referer` and `Origin` headers and replays them via scoped Manifest V3 `declarativeNetRequest` session rules, with automatic offscreen fallback.
 - **Accurate Pre-Download Size Estimates** — Shows exact file sizes for direct videos and measured VBR size estimates (via segment `HEAD` sampling) for HLS streams before you click download, updating live when you switch qualities.
 - **Custom Save Names That Stick** — Enforces your exact save name via `onDeterminingFilename` so browser UUIDs or server headers never override it.
-- **Google Drive Support** — Detects Drive videos on standalone pages and embedded iframes, probing the untouched original file (with `authuser` and large-file confirmation support) and falling back to playback streams.
+- **Social Media & Google Drive Support** — Works on X (Twitter), Reddit (`v.redd.it`), Facebook/Instagram (`fbcdn.net` with automatic `bytestart`/`byteend` stripping & audio-track pairing), Snapchat, TikTok, and Google Drive (including multi-account & large-file original downloads).
 - **Lossless Size Optimization & `ffmpeg` Export** — Automatically strips MPEG-TS null stuffing packets (`PID 0x1FFF`) with zero quality loss during HLS stitching, and generates header-authenticated `ffmpeg -c copy -movflags +faststart` commands.
 - **100% Local & Private** — Runs entirely inside your browser with zero tracking and zero external servers. *(Respects DRM — Widevine/PlayReady and YouTube anti-bot streams are not supported.)*

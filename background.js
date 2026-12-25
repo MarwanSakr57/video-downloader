@@ -6,6 +6,7 @@ const MIN_DIRECT_VIDEO_BYTES = 120 * 1024; // skip tiny probe/chunk files < 120 
 
 // In-memory cache mirrored to chrome.storage.session so MV3 worker restarts keep state
 let tabMedia = {}; // { [tabId]: MediaItem[] }
+let tabAudio = {}; // { [tabId]: { [pairKey]: { url, reqHeaders } } } for demuxed DASH (Reddit/FB/IG)
 let activeDownloads = {}; // { [id]: { id, tabId, filename, status, percent, done, total, error } }
 let stateLoaded = false;
 
@@ -169,12 +170,145 @@ function parseGoogleVideoPlayback(url, contentType, initiator) {
   }
 }
 
+function parseFbcdnMedia(url, contentType) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)(fbcdn\.net|cdninstagram\.com)$/i.test(u.hostname)) return null;
+    const ct = (contentType || "").toLowerCase().split(";")[0].trim();
+    const pathLower = u.pathname.toLowerCase();
+    if (!pathLower.endsWith(".mp4") && !ct.startsWith("video/") && !ct.startsWith("audio/")) return null;
+
+    // Decode Facebook/Instagram base64 `efg` metadata to detect audio vs video, resolution, and asset ID
+    let vencodeTag = "";
+    let assetId = "";
+    const efg = u.searchParams.get("efg");
+    if (efg) {
+      try {
+        const padded = efg.replace(/-/g, "+").replace(/_/g, "/");
+        const meta = JSON.parse(atob(padded));
+        vencodeTag = String(meta.vencode_tag || "").toLowerCase();
+        assetId = String(meta.xpv_asset_id || meta.video_id || "");
+      } catch (_) {}
+    }
+
+    // Strip MSE byte-range params so downloading fetches the complete file instead of a tiny fragment
+    const fullUrl = new URL(u.href);
+    fullUrl.searchParams.delete("bytestart");
+    fullUrl.searchParams.delete("byteend");
+
+    const isAudio = ct.startsWith("audio/") || /audio|heaac|aac|opus/i.test(vencodeTag);
+    const pairKey = assetId ? `fb:${assetId}` : "";
+    if (isAudio) {
+      return { isAudioOnly: true, pairKey, normalizedUrl: fullUrl.href };
+    }
+
+    const resMatch = vencodeTag.match(/(\d{3,4})p/i);
+    const height = resMatch ? Number(resMatch[1]) : 0;
+    const isDash = vencodeTag.includes("dash") || u.searchParams.has("bytestart");
+    const qualityLabel = height ? (isDash ? `${height}p` : `${height}p`) : "";
+
+    return {
+      kind: "MP4",
+      ext: "mp4",
+      normalizedUrl: fullUrl.href,
+      dedupeKey: `fb:${assetId || cleanUrlBase(u.href)}:${vencodeTag || height || "mp4"}`,
+      pairKey,
+      qualityLabel,
+      height,
+      muxed: !isDash,
+      skipMinSize: true,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseRedditMedia(url, contentType) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)v\.redd\.it$/i.test(u.hostname)) return null;
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const mediaId = parts[0];
+    const file = parts[parts.length - 1];
+    const fileLower = file.toLowerCase();
+    const ct = (contentType || "").toLowerCase().split(";")[0].trim();
+
+    if (fileLower.endsWith(".m3u8") || ct === "application/vnd.apple.mpegurl") {
+      return { kind: "HLS", ext: "ts", dedupeKey: `reddit:hls:${mediaId}`, pairKey: `reddit:${mediaId}` };
+    }
+    if (fileLower.endsWith(".mpd") || ct === "application/dash+xml") {
+      return { kind: "DASH", ext: "mp4", dedupeKey: `reddit:dash:${mediaId}`, pairKey: `reddit:${mediaId}` };
+    }
+    if (/^(?:dash|cmaf)_audio/i.test(file) || ct.startsWith("audio/")) {
+      return { isAudioOnly: true, pairKey: `reddit:${mediaId}`, normalizedUrl: `${u.origin}${u.pathname}` };
+    }
+    if (/^(?:dash|cmaf)_(\d+)\.mp4$/i.test(file)) {
+      const height = Number(file.match(/(\d+)/)[1]) || 0;
+      return {
+        kind: "MP4",
+        ext: "mp4",
+        normalizedUrl: `${u.origin}${u.pathname}`,
+        dedupeKey: `reddit:mp4:${mediaId}:${height}`,
+        pairKey: `reddit:${mediaId}`,
+        qualityLabel: height ? `${height}p` : "",
+        height,
+        muxed: false,
+        skipMinSize: true,
+      };
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseTwitterMedia(url, contentType) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)video\.twimg\.com$/i.test(u.hostname)) return null;
+    const ct = (contentType || "").toLowerCase().split(";")[0].trim();
+    const pathLower = u.pathname.toLowerCase();
+    if (pathLower.endsWith(".m3u8") || ct === "application/vnd.apple.mpegurl") {
+      return { kind: "HLS", ext: "ts" };
+    }
+    if (pathLower.endsWith(".mp4") || ct === "video/mp4") {
+      const resMatch = u.pathname.match(/\/(\d{3,4})x(\d{3,4})\//);
+      const height = resMatch ? Math.min(Number(resMatch[1]), Number(resMatch[2])) : 0;
+      return {
+        kind: "MP4",
+        ext: "mp4",
+        qualityLabel: height ? `${height}p` : "",
+        height,
+        muxed: true,
+      };
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function classifyRequest(url, contentType, initiator) {
   const gvp = parseGoogleVideoPlayback(url, contentType, initiator);
   if (gvp) return gvp;
 
+  const fb = parseFbcdnMedia(url, contentType);
+  if (fb) return fb;
+
+  const reddit = parseRedditMedia(url, contentType);
+  if (reddit) return reddit;
+
+  const tw = parseTwitterMedia(url, contentType);
+  if (tw) return tw;
+
   const ct = (contentType || "").toLowerCase().split(";")[0].trim();
   const pathLower = cleanUrlBase(url).toLowerCase();
+
+  // Never classify audio-only responses (e.g. audio/mp4 DASH tracks) as video
+  if (ct.startsWith("audio/") && ct !== "audio/mpegurl") {
+    return null;
+  }
 
   // Skip individual HLS/DASH segments so the list stays clean
   if (/\.(ts|m4s|m4a|vtt|srt|key|aac|mp3|jpg|jpeg|png|webp|gif)$/.test(pathLower)) {
@@ -318,6 +452,7 @@ function parseM3u8Text(text, baseUrl) {
       (a, b) =>
         (b.height - a.height) ||
         (b.pixels - a.pixels) ||
+        (Number(!b.audioUrl) - Number(!a.audioUrl)) ||
         (b.bandwidth - a.bandwidth) ||
         (b.avgBandwidth - a.avgBandwidth) ||
         (b.frameRate - a.frameRate)
@@ -613,6 +748,11 @@ async function addMediaItem(tabId, item) {
     }
   }
 
+  // Attach any previously captured paired audio track (e.g. Reddit/Facebook/Instagram DASH)
+  if (item.pairKey && !item.audioUrl && tabAudio[tabId] && tabAudio[tabId][item.pairKey]) {
+    item.audioUrl = tabAudio[tabId][item.pairKey].url;
+  }
+
   list.unshift(item);
   sortTabMedia(tabId);
   if (list.length > MAX_ITEMS_PER_TAB) {
@@ -689,8 +829,39 @@ chrome.webRequest.onHeadersReceived.addListener(
     const classified = classifyRequest(details.url, contentType, details.initiator);
     if (!classified) return;
 
+    const captured = capturedReqHeaders.get(details.requestId);
+    const reqHeaders = normalizeReqHeaders(
+      captured || inferHeadersFromInitiator(details.initiator, details.url, details.type)
+    );
+
+    // Record audio-only DASH tracks (Reddit/Facebook/Instagram) and pair them with matching video items
+    if (classified.isAudioOnly) {
+      if (classified.pairKey) {
+        if (!tabAudio[details.tabId]) tabAudio[details.tabId] = {};
+        tabAudio[details.tabId][classified.pairKey] = {
+          url: classified.normalizedUrl || details.url,
+          reqHeaders,
+        };
+        const list = tabMedia[details.tabId];
+        if (Array.isArray(list)) {
+          let updated = false;
+          for (const m of list) {
+            if (m.pairKey === classified.pairKey && !m.audioUrl) {
+              m.audioUrl = classified.normalizedUrl || details.url;
+              updated = true;
+            }
+          }
+          if (updated) {
+            persistTabMedia();
+            broadcastMediaUpdate(details.tabId);
+          }
+        }
+      }
+      return;
+    }
+
     const sizeBytes = parseTotalSize(details.responseHeaders);
-    // Filter out tiny direct video probes/segments (skip for MSE chunked streams like Google Drive)
+    // Filter out tiny direct video probes/segments (skip for MSE chunked streams like Google Drive/FB/Reddit)
     if (
       !classified.skipMinSize &&
       classified.kind !== "HLS" &&
@@ -701,16 +872,14 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    const captured = capturedReqHeaders.get(details.requestId);
-    const reqHeaders = normalizeReqHeaders(
-      captured || inferHeadersFromInitiator(details.initiator, details.url, details.type)
-    );
     const finalUrl = classified.normalizedUrl || details.url;
 
     const item = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       url: finalUrl,
       dedupeKey: classified.dedupeKey || "",
+      pairKey: classified.pairKey || "",
+      audioUrl: "",
       kind: classified.kind,
       ext: classified.ext,
       sizeBytes: classified.skipMinSize ? 0 : sizeBytes,
@@ -739,6 +908,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.url) {
     await ensureStateLoaded();
     probedDriveFiles.delete(tabId);
+    delete tabAudio[tabId];
     if (tabMedia[tabId]) {
       delete tabMedia[tabId];
       persistTabMedia();
@@ -750,6 +920,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ensureStateLoaded();
   probedDriveFiles.delete(tabId);
+  delete tabAudio[tabId];
   if (tabMedia[tabId]) {
     delete tabMedia[tabId];
     persistTabMedia();
@@ -1135,6 +1306,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       await ensureStateLoaded();
       probedDriveFiles.delete(msg.tabId);
+      delete tabAudio[msg.tabId];
       delete tabMedia[msg.tabId];
       persistTabMedia();
       updateBadge(msg.tabId);

@@ -179,7 +179,8 @@ function shellQuote(value) {
 
 function buildCopyText(item, chosenUrl, selectedVariant) {
   const url = chosenUrl || item.url;
-  if (item.kind === "HLS" || item.kind === "DASH") {
+  const pairedAudio = (selectedVariant && selectedVariant.audioUrl) || item.audioUrl || "";
+  if (item.kind === "HLS" || item.kind === "DASH" || pairedAudio) {
     const out = `${sanitizeBaseName(filenameInput.value || item.nameHint)}.mp4`;
     // Replay the embed player's identity so ffmpeg does not get the same 403
     const h = item.reqHeaders || {};
@@ -187,7 +188,7 @@ function buildCopyText(item, chosenUrl, selectedVariant) {
     if (h.referer) headerArgs.push("-referer", shellQuote(h.referer));
     if (h.origin) headerArgs.push("-headers", shellQuote(`Origin: ${h.origin}`));
 
-    if (selectedVariant && selectedVariant.audioUrl) {
+    if (pairedAudio) {
       return [
         "ffmpeg",
         ...headerArgs,
@@ -195,7 +196,7 @@ function buildCopyText(item, chosenUrl, selectedVariant) {
         shellQuote(url),
         ...headerArgs,
         "-i",
-        shellQuote(selectedVariant.audioUrl),
+        shellQuote(pairedAudio),
         "-c",
         "copy",
         "-movflags",
@@ -272,6 +273,9 @@ function renderList() {
     const renderMeta = (sizeBytes, sizeEstimated) => {
       const metaParts = [];
       if (item.qualityLabel) metaParts.push(item.qualityLabel);
+      if (item.muxed === false && item.kind !== "HLS") {
+        metaParts.push(item.audioUrl ? "video only · V+A via ffmpeg" : "video only");
+      }
       const sizeTxt = formatSizeLabel(sizeBytes, sizeEstimated);
       if (sizeTxt) metaParts.push(sizeTxt);
       if (item.durationSec > 0) metaParts.push(formatDuration(item.durationSec));
@@ -452,8 +456,14 @@ function renderList() {
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "copy-btn";
-      copyBtn.textContent = item.kind === "HLS" || item.kind === "DASH" ? "ffmpeg" : "Copy URL";
-      copyBtn.title = item.kind === "HLS" || item.kind === "DASH" ? "Copy ffmpeg command" : "Copy direct video URL";
+      const hasPairedAudio = Boolean((selectedVariant && selectedVariant.audioUrl) || item.audioUrl);
+      const useFfmpeg = item.kind === "HLS" || item.kind === "DASH" || hasPairedAudio;
+      copyBtn.textContent = hasPairedAudio ? "ffmpeg V+A" : useFfmpeg ? "ffmpeg" : "Copy URL";
+      copyBtn.title = hasPairedAudio
+        ? "Copy ffmpeg command to merge video + audio losslessly"
+        : useFfmpeg
+        ? "Copy ffmpeg command"
+        : "Copy direct video URL";
       copyBtn.addEventListener("click", async () => {
         await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), copyBtn, "Copied");
       });
