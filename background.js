@@ -1202,6 +1202,7 @@ function sanitizeFilename(raw, ext) {
 // ---------------------------------------------------------------------------
 const desiredFilenamesById = new Map(); // downloadId -> filename
 const desiredFilenamesByUrl = new Map(); // url -> filename
+const blobUrlsByDownloadId = new Map(); // downloadId -> blobUrl (revoked as soon as download ends)
 
 chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   if (downloadItem.byExtensionId !== chrome.runtime.id) return;
@@ -1324,6 +1325,13 @@ chrome.downloads.onChanged.addListener((delta) => {
   if (state !== "complete" && state !== "interrupted") return;
   (async () => {
     desiredFilenamesById.delete(delta.id);
+    const blobToRevoke = blobUrlsByDownloadId.get(delta.id);
+    if (blobToRevoke) {
+      blobUrlsByDownloadId.delete(delta.id);
+      chrome.runtime.sendMessage({ type: "OFFSCREEN_REVOKE_URL", blobUrl: blobToRevoke }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
     let error = delta.error && delta.error.current ? delta.error.current : "";
     try {
       const [dl] = await chrome.downloads.search({ id: delta.id });
@@ -1603,13 +1611,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const info = activeDownloads[msg.id];
     closeHeaderSession(msg.sid || (info && info.sid));
     const finalName = sanitizeFilename(msg.filename || (info && info.filename) || "video", msg.ext || "ts");
-    startTrackedBrowserDownload(msg.blobUrl, finalName, () => {
-      // Give browser time to start reading the blob URL before revoking
+    startTrackedBrowserDownload(msg.blobUrl, finalName, (downloadId) => {
+      if (downloadId) {
+        blobUrlsByDownloadId.set(downloadId, msg.blobUrl);
+      }
+      // Safety net in case the download event is missed; normal path revokes immediately on completion
       setTimeout(() => {
+        if (downloadId && !blobUrlsByDownloadId.has(downloadId)) return;
+        if (downloadId) blobUrlsByDownloadId.delete(downloadId);
         chrome.runtime.sendMessage({ type: "OFFSCREEN_REVOKE_URL", blobUrl: msg.blobUrl }, () => {
           void chrome.runtime.lastError;
         });
-      }, 10000);
+      }, 60000);
     });
     delete activeDownloads[msg.id];
     broadcastDownloads();
