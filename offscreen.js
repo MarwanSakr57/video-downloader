@@ -485,8 +485,8 @@ async function runDirectDownload(id, url, filename, ext, sid) {
 
     const total = Number(res.headers.get("content-length")) || 0;
     const mime = (res.headers.get("content-type") || "video/mp4").split(";")[0].trim().toLowerCase();
-    if (mime.startsWith("text/html")) {
-      throw new Error("Server returned an HTML page instead of a video (login or permission check required).");
+    if (mime.startsWith("text/html") || mime === "application/pdf") {
+      throw new Error(`Server returned ${mime} instead of a video.`);
     }
     const reader = res.body.getReader();
     const parts = [];

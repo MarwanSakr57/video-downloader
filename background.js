@@ -329,8 +329,14 @@ function classifyRequest(url, contentType, initiator) {
   const ct = (contentType || "").toLowerCase().split(";")[0].trim();
   const pathLower = cleanUrlBase(url).toLowerCase();
 
-  // Never classify audio-only responses (e.g. audio/mp4 DASH tracks) as video
-  if (ct.startsWith("audio/") && ct !== "audio/mpegurl") {
+  // Never classify PDFs, images, text, fonts, or audio-only responses as video
+  if (
+    ct === "application/pdf" ||
+    ct.startsWith("image/") ||
+    ct.startsWith("text/") ||
+    ct.startsWith("font/") ||
+    (ct.startsWith("audio/") && ct !== "audio/mpegurl")
+  ) {
     return null;
   }
 
@@ -1209,7 +1215,7 @@ async function probeGoogleDriveFile(tabId, fileInfo) {
     }
   }
 
-  if (!probe.ok || probe.isHtml || !probe.ct || probe.ct.startsWith("application/json")) {
+  if (!probe.ok || probe.isHtml || !probe.ct) {
     // Allow re-probing on refresh if the user just signed in or switched accounts
     seen.delete(cacheKey);
     return;
@@ -1217,6 +1223,17 @@ async function probeGoogleDriveFile(tabId, fileInfo) {
 
   const dispName = parseDispositionFilename(probe.disp);
   const rawName = dispName || titleHint || "";
+  const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|avi|flv|wmv|ts|ogv|3gp)$/i;
+  const isVideoMime = probe.ct.startsWith("video/");
+  const isOctetVideo =
+    (probe.ct === "application/octet-stream" || probe.ct === "binary/octet-stream") &&
+    VIDEO_EXT_RE.test(rawName);
+
+  // Strictly only accept actual videos (never PDFs, docs, images, or archives on Google Drive!)
+  if (!isVideoMime && !isOctetVideo) {
+    return;
+  }
+
   const extMatch = rawName.match(/\.(mp4|webm|mov|m4v|mkv)$/i);
   let ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
   if (!extMatch) {
