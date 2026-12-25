@@ -108,25 +108,46 @@ const GOOGLE_VIDEO_ITAGS = {
   "160": { height: 144, label: "144p", muxed: false },
 };
 
-function parseGoogleVideoPlayback(url, contentType) {
+function parseGoogleVideoPlayback(url, contentType, initiator) {
   try {
     const u = new URL(url);
     if (!/(^|\.)(googlevideo\.com|googleusercontent\.com|google\.com)$/i.test(u.hostname)) return null;
     if (!/\/videoplayback$/i.test(u.pathname)) return null;
 
+    // YouTube / YouTube Shorts use SABR/UMP + BotGuard anti-bot tokens; raw videoplayback
+    // URLs only return a ~3 KB stub/redirect, so only capture Google Drive streams here.
+    const initHost = (() => {
+      try {
+        return initiator ? new URL(initiator).hostname.toLowerCase() : "";
+      } catch (_) {
+        return "";
+      }
+    })();
+    if (/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(initHost)) {
+      return null;
+    }
+
     const mime = (u.searchParams.get("mime") || contentType || "").toLowerCase();
     const itag = u.searchParams.get("itag") || "";
     if (mime.startsWith("audio/") || GOOGLE_AUDIO_ITAGS.has(itag)) return null;
 
-    // Strip MSE byte-range/chunking params so downloading fetches the full stream
+    // Respect signed query parameters (`sparams`): deleting any signed param causes 403!
+    const signedParams = new Set(
+      (u.searchParams.get("sparams") || "")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    );
     const fullUrl = new URL(u.href);
     for (const p of ["range", "rn", "rbuf", "ump", "srfvp", "alr"]) {
-      fullUrl.searchParams.delete(p);
+      if (!signedParams.has(p)) {
+        fullUrl.searchParams.delete(p);
+      }
     }
 
     const isWebm = mime.includes("webm");
     const info = GOOGLE_VIDEO_ITAGS[itag] || null;
-    const docId = u.searchParams.get("docid") || u.searchParams.get("id") || u.pathname;
+    const docId = u.searchParams.get("docid") || u.searchParams.get("driveid") || u.searchParams.get("id") || u.pathname;
     const qualityLabel = info
       ? info.muxed
         ? info.label
@@ -148,8 +169,8 @@ function parseGoogleVideoPlayback(url, contentType) {
   }
 }
 
-function classifyRequest(url, contentType) {
-  const gvp = parseGoogleVideoPlayback(url, contentType);
+function classifyRequest(url, contentType, initiator) {
+  const gvp = parseGoogleVideoPlayback(url, contentType, initiator);
   if (gvp) return gvp;
 
   const ct = (contentType || "").toLowerCase().split(";")[0].trim();
@@ -508,7 +529,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (details.url.startsWith("chrome-extension://") || details.url.startsWith("extension://")) return;
 
     const contentType = getHeader(details.responseHeaders, "content-type");
-    const classified = classifyRequest(details.url, contentType);
+    const classified = classifyRequest(details.url, contentType, details.initiator);
     if (!classified) return;
 
     const sizeBytes = parseTotalSize(details.responseHeaders);
@@ -599,67 +620,156 @@ function parseDispositionFilename(header) {
   return plain && plain[1] ? plain[1].trim() : "";
 }
 
-async function probeGoogleDriveFile(tabId, fileId, titleHint, reqHeaders) {
+function parseDriveConfirmForm(html, fallbackAction) {
+  // Google Drive serves an HTML virus-scan confirmation form for large (>100 MB) downloadable files
+  const formMatch = html.match(/<form[^>]*id=["']download-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
+    html.match(/<form[^>]*action=["']([^"']*usercontent\.google\.com\/download[^"']*)["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (!formMatch) return "";
+
+  const formTag = formMatch[0];
+  const actionMatch = formTag.match(/action=["']([^"']+)["']/i);
+  const action = (actionMatch ? actionMatch[1] : fallbackAction).replace(/&amp;/g, "&");
+  const params = new URLSearchParams();
+  const inputRe = /<input[^>]*>/gi;
+  let m;
+  while ((m = inputRe.exec(formTag)) !== null) {
+    const tag = m[0];
+    const nameM = tag.match(/\bname=["']([^"']+)["']/i);
+    const valM = tag.match(/\bvalue=["']([^"']*)["']/i);
+    if (nameM && valM) {
+      params.set(nameM[1], valM[1].replace(/&amp;/g, "&"));
+    }
+  }
+  if (!params.has("id")) return "";
+  try {
+    const u = new URL(action);
+    for (const [k, v] of params.entries()) u.searchParams.set(k, v);
+    return u.href;
+  } catch (_) {
+    return "";
+  }
+}
+
+async function probeDriveUrl(url) {
+  // Abort right after headers arrive so we never pull the whole video during probing
+  const ctrl = new AbortController();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      redirect: "follow",
+      signal: ctrl.signal,
+    });
+    const ct = (res.headers.get("content-type") || "").toLowerCase().split(";")[0].trim();
+    const disp = res.headers.get("content-disposition") || "";
+    const contentLength = Number(res.headers.get("content-length")) || 0;
+    const finalUrl = res.url || url;
+
+    if (res.ok && ct.startsWith("text/html")) {
+      const html = await res.text();
+      return { ok: true, isHtml: true, html, finalUrl, ct, disp, contentLength };
+    }
+    ctrl.abort();
+    return { ok: res.ok, status: res.status, isHtml: false, html: "", finalUrl, ct, disp, contentLength };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+async function probeGoogleDriveFile(tabId, fileInfo) {
+  const fileId = fileInfo && fileInfo.fileId;
   if (!fileId) return;
+  const authuser = fileInfo.authuser != null && fileInfo.authuser !== "" ? String(fileInfo.authuser) : "";
+  const resourcekey = fileInfo.resourcekey || "";
+  const titleHint = fileInfo.titleHint || "";
+
   let seen = probedDriveFiles.get(tabId);
   if (!seen) {
     seen = new Set();
     probedDriveFiles.set(tabId, seen);
   }
-  if (seen.has(fileId)) return;
-  seen.add(fileId);
+  const cacheKey = `${fileId}:${authuser}`;
+  if (seen.has(cacheKey)) return;
+  seen.add(cacheKey);
 
-  const downloadUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
-  try {
-    const res = await fetch(downloadUrl, {
-      method: "GET",
-      headers: { Range: "bytes=0-0" },
-      credentials: "include",
-    });
-    if (!res.ok) return;
-    const ct = (res.headers.get("content-type") || "").toLowerCase().split(";")[0].trim();
-    // View-only files or virus-scan/login walls return text/html
-    if (!ct || ct.startsWith("text/html") || ct.startsWith("application/json")) return;
+  const buildUrl = (base) => {
+    const u = new URL(base);
+    u.searchParams.set("id", fileId);
+    u.searchParams.set("export", "download");
+    u.searchParams.set("confirm", "t");
+    if (authuser) u.searchParams.set("authuser", authuser);
+    if (resourcekey) u.searchParams.set("resourcekey", resourcekey);
+    return u.href;
+  };
 
-    const dispName = parseDispositionFilename(res.headers.get("content-disposition") || "");
-    const rawName = dispName || titleHint || "";
-    const extMatch = rawName.match(/\.(mp4|webm|mov|m4v|mkv)$/i);
-    let ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
-    if (!extMatch) {
-      if (ct === "video/webm") ext = "webm";
-      else if (ct === "video/quicktime") ext = "mov";
-      else if (ct === "video/x-matroska") ext = "mkv";
+  let targetUrl = buildUrl("https://drive.usercontent.google.com/download");
+  let probe = await probeDriveUrl(targetUrl);
+
+  // If Google returned the large-file virus-scan HTML page, extract the confirmed download URL
+  if (probe.ok && probe.isHtml && probe.html) {
+    const confirmedUrl = parseDriveConfirmForm(probe.html, "https://drive.usercontent.google.com/download");
+    if (confirmedUrl) {
+      targetUrl = confirmedUrl;
+      probe = await probeDriveUrl(targetUrl);
     }
-
-    const contentRange = res.headers.get("content-range") || "";
-    const crMatch = contentRange.match(/\/(\d+)$/);
-    const sizeBytes = crMatch ? Number(crMatch[1]) || 0 : Number(res.headers.get("content-length")) || 0;
-    const cleanHint = rawName.replace(/\.(mp4|webm|mov|m4v|mkv)$/i, "").trim();
-
-    await addMediaItem(tabId, {
-      id: `gdrive-${fileId}`,
-      url: downloadUrl,
-      dedupeKey: `gdrive:${fileId}`,
-      kind: ext === "webm" ? "WEBM" : ext === "mov" ? "MOV" : "MP4",
-      ext,
-      sizeBytes,
-      nameHint: cleanHint || "Google Drive Video",
-      qualityLabel: "Original",
-      height: 9999,
-      muxed: true,
-      isDriveOriginal: true,
-      isMaster: false,
-      variants: [],
-      durationSec: 0,
-      segmentCount: 0,
-      drmProtected: false,
-      reqHeaders: normalizeReqHeaders(reqHeaders),
-      headerSource: "inferred",
-      detectedAt: Date.now(),
-    });
-  } catch (_) {
-    // View-only or blocked; sniffed videoplayback streams still handle playback
   }
+
+  // Fallback to drive.google.com/uc (handles some workspace / authuser redirects)
+  if (!probe.ok || probe.isHtml) {
+    const ucUrl = buildUrl("https://drive.google.com/uc");
+    const ucProbe = await probeDriveUrl(ucUrl);
+    if (ucProbe.ok && ucProbe.isHtml && ucProbe.html) {
+      const confirmedUrl = parseDriveConfirmForm(ucProbe.html, "https://drive.usercontent.google.com/download");
+      if (confirmedUrl) {
+        targetUrl = confirmedUrl;
+        probe = await probeDriveUrl(targetUrl);
+      }
+    } else if (ucProbe.ok && !ucProbe.isHtml) {
+      targetUrl = ucProbe.finalUrl || ucUrl;
+      probe = ucProbe;
+    }
+  }
+
+  if (!probe.ok || probe.isHtml || !probe.ct || probe.ct.startsWith("application/json")) {
+    // Allow re-probing on refresh if the user just signed in or switched accounts
+    seen.delete(cacheKey);
+    return;
+  }
+
+  const dispName = parseDispositionFilename(probe.disp);
+  const rawName = dispName || titleHint || "";
+  const extMatch = rawName.match(/\.(mp4|webm|mov|m4v|mkv)$/i);
+  let ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
+  if (!extMatch) {
+    if (probe.ct === "video/webm") ext = "webm";
+    else if (probe.ct === "video/quicktime") ext = "mov";
+    else if (probe.ct === "video/x-matroska") ext = "mkv";
+  }
+
+  const cleanHint = rawName.replace(/\.(mp4|webm|mov|m4v|mkv)$/i, "").trim();
+
+  await addMediaItem(tabId, {
+    id: `gdrive-${fileId}`,
+    url: probe.finalUrl || targetUrl,
+    dedupeKey: `gdrive:${fileId}`,
+    kind: ext === "webm" ? "WEBM" : ext === "mov" ? "MOV" : "MP4",
+    ext,
+    sizeBytes: probe.contentLength,
+    nameHint: cleanHint || "Google Drive Video",
+    qualityLabel: "Original",
+    height: 9999,
+    muxed: true,
+    isDriveOriginal: true,
+    isMaster: false,
+    variants: [],
+    durationSec: 0,
+    segmentCount: 0,
+    drmProtected: false,
+    // Plain Drive navigation Referer with NO Origin header so Drive doesn't reject as cross-origin
+    reqHeaders: { referer: "https://drive.google.com/", origin: "" },
+    headerSource: "inferred",
+    detectedAt: Date.now(),
+  });
 }
 
 // Offscreen document helper for parallel HLS fetching & Blob URL creation
@@ -880,9 +990,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       await ensureStateLoaded();
       await Promise.all(
-        msg.files.map((f) =>
-          f && f.fileId ? probeGoogleDriveFile(msg.tabId, f.fileId, f.titleHint || "", f.reqHeaders) : null
-        )
+        msg.files.map((f) => (f && f.fileId ? probeGoogleDriveFile(msg.tabId, f) : null))
       );
       sendResponse({ items: tabMedia[msg.tabId] || [] });
     })();

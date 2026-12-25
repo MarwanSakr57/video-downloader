@@ -281,7 +281,10 @@ async function runDirectDownload(id, url, filename, ext, sid) {
     if (res.url && res.url !== url) await allowHosts(sid, [res.url]);
 
     const total = Number(res.headers.get("content-length")) || 0;
-    const mime = (res.headers.get("content-type") || "video/mp4").split(";")[0].trim();
+    const mime = (res.headers.get("content-type") || "video/mp4").split(";")[0].trim().toLowerCase();
+    if (mime.startsWith("text/html")) {
+      throw new Error("Server returned an HTML page instead of a video (login or permission check required).");
+    }
     const reader = res.body.getReader();
     // Fold chunks into Blob parts every ~32 MB so Chrome's blob storage can page large
     // videos to disk instead of holding the whole file in this document's JS heap.

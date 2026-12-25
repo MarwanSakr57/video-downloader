@@ -12,6 +12,7 @@ let activeTabId = null;
 let currentItems = [];
 let activeDownloads = {};
 let drmDetectedOnPage = false;
+let isYouTubeTab = false;
 let userEditedFilename = false;
 
 function setStatus(state, text) {
@@ -61,6 +62,33 @@ function isRestrictedUrl(url = "") {
   );
 }
 
+function isYouTubeUrl(url = "") {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/.test(h);
+  } catch (_) {
+    return false;
+  }
+}
+
+function extractDriveInfoFromUrl(u) {
+  if (!u || typeof u !== "string") return null;
+  const idMatch =
+    u.match(/(?:drive|docs)\.google\.com\/(?:u\/\d+\/)?file\/d\/([a-zA-Z0-9_-]{10,})/i) ||
+    u.match(/drive\.google\.com\/(?:u\/\d+\/)?(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i);
+  if (!idMatch) return null;
+
+  let authuser = "";
+  const uPath = u.match(/\/u\/(\d+)\//i);
+  const uParam = u.match(/[?&]authuser=(\d+)/i);
+  if (uParam) authuser = uParam[1];
+  else if (uPath) authuser = uPath[1];
+
+  const rkMatch = u.match(/[?&]resourcekey=([^&#]+)/i);
+  const resourcekey = rkMatch ? decodeURIComponent(rkMatch[1]) : "";
+  return { fileId: idMatch[1], authuser, resourcekey };
+}
+
 // Injected across all frames to catch direct <video> tags, Google Drive file embeds, and DRM.
 // Also records which Referer/Origin this frame's player would send, for embed-only CDNs.
 function scanDomVideosInFrame() {
@@ -72,32 +100,41 @@ function scanDomVideosInFrame() {
   const pageUrl = location.href.split("#")[0];
   const pageOrigin = /^https?:/.test(location.protocol) ? location.origin : "";
 
-  function extractDriveId(u) {
-    if (!u || typeof u !== "string") return "";
-    const m =
-      u.match(/(?:drive|docs)\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/i) ||
-      u.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i);
-    return m ? m[1] : "";
+  function extractDrive(u) {
+    if (!u || typeof u !== "string") return null;
+    const idMatch =
+      u.match(/(?:drive|docs)\.google\.com\/(?:u\/\d+\/)?file\/d\/([a-zA-Z0-9_-]{10,})/i) ||
+      u.match(/drive\.google\.com\/(?:u\/\d+\/)?(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i);
+    if (!idMatch) return null;
+    let authuser = "";
+    const uPath = u.match(/\/u\/(\d+)\//i);
+    const uParam = u.match(/[?&]authuser=(\d+)/i);
+    if (uParam) authuser = uParam[1];
+    else if (uPath) authuser = uPath[1];
+    const rkMatch = u.match(/[?&]resourcekey=([^&#]+)/i);
+    return {
+      fileId: idMatch[1],
+      authuser,
+      resourcekey: rkMatch ? decodeURIComponent(rkMatch[1]) : "",
+    };
   }
 
-  function addDriveId(id, titleHint) {
-    if (!id || seenDriveIds.has(id)) return;
-    seenDriveIds.add(id);
+  function addDrive(info, titleHint) {
+    if (!info || !info.fileId || seenDriveIds.has(info.fileId)) return;
+    seenDriveIds.add(info.fileId);
     driveFiles.push({
-      fileId: id,
+      fileId: info.fileId,
+      authuser: info.authuser || "",
+      resourcekey: info.resourcekey || "",
       titleHint: (titleHint || "").replace(/\s*-\s*Google Drive$/i, "").trim(),
-      reqHeaders: pageOrigin ? { referer: pageUrl, origin: pageOrigin } : { referer: "", origin: "" },
+      reqHeaders: { referer: "https://drive.google.com/", origin: "" },
     });
   }
 
   // Detect Google Drive when open directly or inside an embedded iframe
-  const selfDriveId = extractDriveId(pageUrl);
-  if (selfDriveId) {
-    addDriveId(selfDriveId, document.title || "");
-  }
+  addDrive(extractDrive(pageUrl), document.title || "");
   for (const frame of document.querySelectorAll("iframe[src]")) {
-    const fid = extractDriveId(frame.getAttribute("src") || frame.src || "");
-    if (fid) addDriveId(fid, frame.title || "");
+    addDrive(extractDrive(frame.getAttribute("src") || frame.src || ""), frame.title || "");
   }
 
   // Default referrer policy (strict-origin-when-cross-origin): full URL same-origin, origin otherwise
@@ -174,6 +211,11 @@ function renderList() {
       emptyStateEl.querySelector(".empty-title").textContent = "DRM-protected player detected";
       emptyStateEl.querySelector(".empty-hint").textContent =
         "This site uses encrypted DRM (Widevine/PlayReady), which cannot be downloaded.";
+    } else if (isYouTubeTab) {
+      setStatus("empty", "YouTube is not supported");
+      emptyStateEl.querySelector(".empty-title").textContent = "YouTube / Shorts not supported";
+      emptyStateEl.querySelector(".empty-hint").textContent =
+        "YouTube streams use SABR/UMP and anti-bot tokens that cannot be downloaded directly by this extension.";
     } else {
       setStatus("empty", "No videos detected yet");
       emptyStateEl.querySelector(".empty-title").textContent = "No videos detected yet";
@@ -401,6 +443,7 @@ async function loadTabMedia(prefillName = false) {
     }
 
     activeTabId = tab.id;
+    isYouTubeTab = isYouTubeUrl(tab.url);
     if (prefillName && tab.title) {
       filenameInput.value = sanitizeBaseName(tab.title);
     }
@@ -424,6 +467,18 @@ async function loadTabMedia(prefillName = false) {
     activeDownloads = bgData.downloads || {};
 
     // 2. Also scan DOM across all frames for direct <video> URLs, Google Drive embeds, & DRM
+    const driveFiles = [];
+    const seenDrive = new Set();
+    const tabDrive = extractDriveInfoFromUrl(tab.url || "");
+    if (tabDrive && !seenDrive.has(tabDrive.fileId)) {
+      seenDrive.add(tabDrive.fileId);
+      driveFiles.push({
+        ...tabDrive,
+        titleHint: sanitizeBaseName(tab.title || ""),
+        reqHeaders: { referer: "https://drive.google.com/", origin: "" },
+      });
+    }
+
     try {
       const domRes = await chrome.scripting.executeScript({
         target: { tabId: activeTabId, allFrames: true },
@@ -431,8 +486,6 @@ async function loadTabMedia(prefillName = false) {
       });
 
       const directUrls = [];
-      const driveFiles = [];
-      const seenDrive = new Set();
       for (const entry of domRes || []) {
         const r = entry && entry.result;
         if (!r) continue;
@@ -464,23 +517,23 @@ async function loadTabMedia(prefillName = false) {
           currentItems = merged.items;
         }
       }
-
-      if (driveFiles.length > 0) {
-        const mergedDrive = await new Promise((resolve) => {
-          chrome.runtime.sendMessage(
-            { type: "ADD_DRIVE_FILES", tabId: activeTabId, files: driveFiles },
-            (resp) => {
-              void chrome.runtime.lastError;
-              resolve(resp);
-            }
-          );
-        });
-        if (mergedDrive && Array.isArray(mergedDrive.items)) {
-          currentItems = mergedDrive.items;
-        }
-      }
     } catch (_) {
       // Some sandboxed iframes block script injection; network sniffer still works
+    }
+
+    if (driveFiles.length > 0) {
+      const mergedDrive = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          { type: "ADD_DRIVE_FILES", tabId: activeTabId, files: driveFiles },
+          (resp) => {
+            void chrome.runtime.lastError;
+            resolve(resp);
+          }
+        );
+      });
+      if (mergedDrive && Array.isArray(mergedDrive.items)) {
+        currentItems = mergedDrive.items;
+      }
     }
 
     // If a Drive original file gave us a real filename and the user hasn't typed one, use it
