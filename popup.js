@@ -14,6 +14,8 @@ let activeDownloads = {};
 let drmDetectedOnPage = false;
 let isYouTubeTab = false;
 let userEditedFilename = false;
+let activeVideoInfo = null; // { playing, caption, width, height, duration }
+let currentTabTitleIsGeneric = false;
 
 function setStatus(state, text) {
   statusBox.dataset.state = state;
@@ -25,13 +27,25 @@ function setFeedback(msg, type = "") {
   feedback.className = type ? `feedback ${type}` : "feedback";
 }
 
+function isGenericSiteTitle(title = "") {
+  const clean = title.replace(/^\(\d+\)\s*/, "").trim().toLowerCase();
+  return (
+    !clean ||
+    /^(facebook|watch(\s*\|\s*facebook)?|reels?(\s*\|\s*facebook)?|video(\s*\|\s*facebook)?|instagram|x|home\s*\/\s*x|twitter|reddit|tiktok|snapchat|google drive)$/.test(
+      clean
+    )
+  );
+}
+
 function sanitizeBaseName(raw) {
   const cleaned = (raw || "")
+    .replace(/^\(\d+\)\s*/, "")
     .replace(/\s*-\s*Google Drive$/i, "")
+    .replace(/\s*\|\s*Facebook$/i, "")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
     .replace(/\s+/g, " ")
     .replace(/^[\s.]+|[\s.]+$/g, "")
-    .slice(0, 100);
+    .slice(0, 90);
   return cleaned || "video";
 }
 
@@ -156,6 +170,76 @@ function scanDomVideosInFrame() {
     };
   }
 
+  function extractCaptionForVideo(v) {
+    const cleanText = (s) =>
+      String(s || "")
+        .replace(/[\r\n\t]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const isUseful = (s) => {
+      if (!s || s.length < 4) return false;
+      if (/^(facebook|watch|reels?|play|pause|mute|unmute|video|like|comment|share|follow|\d+:\d+(\s*\/\s*\d+:\d+)?)$/i.test(s)) {
+        return false;
+      }
+      return true;
+    };
+
+    // Walk up the DOM to find the enclosing post/article container (Facebook, X, Reddit, Instagram, etc.)
+    let container = v.closest(
+      '[role="article"], article, shreddit-post, [role="dialog"], [data-pagelet*="FeedUnit"], [data-pagelet*="Watch"], [data-pagelet*="Reel"]'
+    );
+    if (!container) {
+      let el = v.parentElement;
+      for (let depth = 0; depth < 7 && el; depth++) {
+        if (el.innerText && el.innerText.trim().length > 12) {
+          container = el;
+          if (el.getBoundingClientRect().height > 260) break;
+        }
+        el = el.parentElement;
+      }
+    }
+
+    if (container) {
+      // Reddit web component attribute
+      const redditTitle = cleanText(container.getAttribute && container.getAttribute("post-title"));
+      if (isUseful(redditTitle)) return redditTitle.slice(0, 80);
+
+      const selectors = [
+        '[data-ad-preview="message"]',
+        '[data-ad-comet-preview="message"]',
+        '[data-testid="post_message"]',
+        '[data-testid="tweetText"]',
+        '[slot="title"]',
+        'h1',
+        'h2',
+        'h3',
+        'figcaption',
+        'span[dir="auto"]',
+        'div[dir="auto"]',
+      ];
+      for (const sel of selectors) {
+        const nodes = container.querySelectorAll(sel);
+        for (const n of nodes) {
+          if (n.closest("video") || n.querySelector("video")) continue;
+          const t = cleanText(n.textContent);
+          if (isUseful(t) && t.length >= 6) {
+            return t.slice(0, 80);
+          }
+        }
+      }
+    }
+
+    for (const attr of [v.getAttribute("aria-label"), v.title]) {
+      const t = cleanText(attr);
+      if (isUseful(t)) return t.slice(0, 80);
+    }
+    return "";
+  }
+
+  let activeVideo = null;
+  let bestScore = -1;
+
   for (const v of videos) {
     if (v.mediaKeys) hasDrm = true;
     const src = v.currentSrc || v.src || "";
@@ -168,55 +252,29 @@ function scanDomVideosInFrame() {
         found.push({ url: s.src, mime: s.type || "video/mp4", reqHeaders: headersFor(s.src, v) });
       }
     }
-  }
 
-  return { found, driveFiles, hasDrm };
-}
+    // Score each <video> to identify which one the user is currently watching on screen
+    const rect = v.getBoundingClientRect();
+    const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    const visibleArea = visW * visH;
+    const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+    const score = (isPlaying ? 1e9 : 0) + visibleArea;
 
-function shellQuote(value) {
-  return `"${String(value).replace(/["\r\n]/g, "")}"`;
-}
-
-function buildCopyText(item, chosenUrl, selectedVariant) {
-  const url = chosenUrl || item.url;
-  const pairedAudio = (selectedVariant && selectedVariant.audioUrl) || item.audioUrl || "";
-  if (item.kind === "HLS" || item.kind === "DASH" || pairedAudio) {
-    const out = `${sanitizeBaseName(filenameInput.value || item.nameHint)}.mp4`;
-    // Replay the embed player's identity so ffmpeg does not get the same 403
-    const h = item.reqHeaders || {};
-    const headerArgs = ["-user_agent", shellQuote(navigator.userAgent)];
-    if (h.referer) headerArgs.push("-referer", shellQuote(h.referer));
-    if (h.origin) headerArgs.push("-headers", shellQuote(`Origin: ${h.origin}`));
-
-    if (pairedAudio) {
-      return [
-        "ffmpeg",
-        ...headerArgs,
-        "-i",
-        shellQuote(url),
-        ...headerArgs,
-        "-i",
-        shellQuote(pairedAudio),
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        shellQuote(out),
-      ].join(" ");
+    if (score > bestScore && (isPlaying || visibleArea > 10000)) {
+      bestScore = score;
+      activeVideo = {
+        playing: isPlaying,
+        caption: extractCaptionForVideo(v),
+        width: v.videoWidth || 0,
+        height: v.videoHeight || 0,
+        duration: Number.isFinite(v.duration) ? Math.round(v.duration) : 0,
+        score,
+      };
     }
-    return [
-      "ffmpeg",
-      ...headerArgs,
-      "-i",
-      shellQuote(url),
-      "-c",
-      "copy",
-      "-movflags",
-      "+faststart",
-      shellQuote(out),
-    ].join(" ");
   }
-  return url;
+
+  return { found, driveFiles, activeVideo, hasDrm };
 }
 
 function renderList() {
@@ -251,17 +309,56 @@ function renderList() {
     currentItems.length === 1 ? "1 video detected" : `${currentItems.length} videos detected`
   );
 
-  for (let idx = 0; idx < currentItems.length; idx++) {
-    const item = currentItems[idx];
+  // Identify the video the user is actively watching (most recently streaming chunk + DOM match)
+  let nowPlayingId = null;
+  if (currentItems.length > 0) {
+    const now = Date.now();
+    const recent = currentItems.filter((it) => now - (it.lastActiveAt || it.detectedAt || 0) < 90000);
+    const pool = recent.length > 0 ? recent : currentItems;
+    let bestItem = null;
+    let bestScore = -1;
+    for (const it of pool) {
+      const recency = it.lastActiveAt || it.detectedAt || 0;
+      const heightBonus =
+        activeVideoInfo && activeVideoInfo.height && it.height === activeVideoInfo.height ? 5000 : 0;
+      const audioBonus = it.audioUrl || it.muxed !== false ? 1000 : 0;
+      const score = recency + heightBonus + audioBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestItem = it;
+      }
+    }
+    if (bestItem && (activeVideoInfo || currentItems.length > 1)) {
+      nowPlayingId = bestItem.id;
+    }
+  }
+
+  // Place the currently playing video at the very top so it's unmistakable in feeds
+  const orderedItems = [...currentItems].sort((a, b) => {
+    if (a.id === nowPlayingId) return -1;
+    if (b.id === nowPlayingId) return 1;
+    return (b.lastActiveAt || b.detectedAt || 0) - (a.lastActiveAt || a.detectedAt || 0);
+  });
+
+  for (let idx = 0; idx < orderedItems.length; idx++) {
+    const item = orderedItems[idx];
+    const isNowPlaying = item.id === nowPlayingId;
     const dlState = activeDownloads[item.id];
     const card = document.createElement("div");
-    card.className = "media-item";
+    card.className = isNowPlaying ? "media-item active-playing" : "media-item";
 
     const top = document.createElement("div");
     top.className = "media-top";
 
     const badges = document.createElement("div");
     badges.className = "media-badges";
+
+    if (isNowPlaying) {
+      const playingBadge = document.createElement("span");
+      playingBadge.className = "badge playing";
+      playingBadge.textContent = activeVideoInfo && activeVideoInfo.playing ? "NOW PLAYING" : "ON SCREEN";
+      badges.appendChild(playingBadge);
+    }
 
     const kindBadge = document.createElement("span");
     kindBadge.className = item.drmProtected ? "badge drm" : "badge";
@@ -273,9 +370,7 @@ function renderList() {
     const renderMeta = (sizeBytes, sizeEstimated) => {
       const metaParts = [];
       if (item.qualityLabel) metaParts.push(item.qualityLabel);
-      if (item.muxed === false && item.kind !== "HLS") {
-        metaParts.push(item.audioUrl ? "video only · V+A via ffmpeg" : "video only");
-      }
+      if (item.audioUrl) metaParts.push("Video + Audio");
       const sizeTxt = formatSizeLabel(sizeBytes, sizeEstimated);
       if (sizeTxt) metaParts.push(sizeTxt);
       if (item.durationSec > 0) metaParts.push(formatDuration(item.durationSec));
@@ -299,9 +394,13 @@ function renderList() {
 
     const title = document.createElement("div");
     title.className = "media-title";
-    const displayName = item.nameHint || `Embedded Video ${idx + 1}`;
+    const activeCaption = isNowPlaying && activeVideoInfo && activeVideoInfo.caption ? activeVideoInfo.caption : "";
+    const fallbackLabel = item.qualityLabel
+      ? `Video ${idx + 1} (${item.qualityLabel})`
+      : `Video ${idx + 1}`;
+    const displayName = activeCaption || item.nameHint || fallbackLabel;
     title.textContent = displayName;
-    title.title = item.url;
+    title.title = displayName;
     card.appendChild(title);
 
     if (dlState) {
@@ -396,16 +495,21 @@ function renderList() {
         dlBtn.textContent = "DRM Protected";
         dlBtn.disabled = true;
       } else if (item.kind === "DASH") {
-        dlBtn.textContent = "Copy ffmpeg";
-        dlBtn.addEventListener("click", async () => {
-          await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), dlBtn, "Copied!");
-        });
+        dlBtn.textContent = "DASH Stream";
+        dlBtn.disabled = true;
       } else {
         updateDownloadBtnLabel(initialSize, initialEst);
         dlBtn.addEventListener("click", () => {
           setFeedback("");
-          // Always honor the exact Save name shown in the input box
-          const finalBase = sanitizeBaseName(filenameInput.value || item.nameHint || `video-${idx + 1}`);
+          // If the user typed a custom Save name, always use it; otherwise use this video's caption/name
+          const inputVal = filenameInput.value.trim();
+          const finalBase = userEditedFilename && inputVal
+            ? sanitizeBaseName(inputVal)
+            : sanitizeBaseName(
+                activeCaption ||
+                  item.nameHint ||
+                  (!currentTabTitleIsGeneric && inputVal ? inputVal : displayName)
+              );
 
           if (item.kind === "HLS") {
             chrome.runtime.sendMessage(
@@ -427,7 +531,7 @@ function renderList() {
             );
           } else {
             dlBtn.disabled = true;
-            dlBtn.textContent = "Saving...";
+            dlBtn.textContent = item.audioUrl ? "Merging..." : "Saving...";
             chrome.runtime.sendMessage(
               {
                 type: "DOWNLOAD_DIRECT",
@@ -442,6 +546,8 @@ function renderList() {
                 updateDownloadBtnLabel(initialSize, initialEst);
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                   setFeedback((resp && resp.error) || "Download failed.", "error");
+                } else if (resp.muxed) {
+                  setFeedback("Downloading and merging video + audio...", "success");
                 } else if (resp.fallback) {
                   setFeedback("Server refused the direct download; retrying with player headers...", "warn");
                 } else {
@@ -453,25 +559,7 @@ function renderList() {
         });
       }
 
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "copy-btn";
-      const hasPairedAudio = Boolean((selectedVariant && selectedVariant.audioUrl) || item.audioUrl);
-      const useFfmpeg = item.kind === "HLS" || item.kind === "DASH" || hasPairedAudio;
-      copyBtn.textContent = hasPairedAudio ? "ffmpeg V+A" : useFfmpeg ? "ffmpeg" : "Copy URL";
-      copyBtn.title = hasPairedAudio
-        ? "Copy ffmpeg command to merge video + audio losslessly"
-        : useFfmpeg
-        ? "Copy ffmpeg command"
-        : "Copy direct video URL";
-      copyBtn.addEventListener("click", async () => {
-        await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), copyBtn, "Copied");
-      });
-
       controls.appendChild(dlBtn);
-      if (item.kind !== "DASH") {
-        controls.appendChild(copyBtn);
-      }
       card.appendChild(controls);
     }
 
@@ -505,8 +593,12 @@ async function loadTabMedia(prefillName = false) {
 
     activeTabId = tab.id;
     isYouTubeTab = isYouTubeUrl(tab.url);
-    if (prefillName && tab.title) {
+    currentTabTitleIsGeneric = isGenericSiteTitle(tab.title || "");
+    if (prefillName && tab.title && !currentTabTitleIsGeneric) {
       filenameInput.value = sanitizeBaseName(tab.title);
+    } else if (prefillName && currentTabTitleIsGeneric) {
+      filenameInput.value = "";
+      filenameInput.placeholder = "Auto (uses video caption)";
     }
 
     if (isRestrictedUrl(tab.url)) {
@@ -547,10 +639,14 @@ async function loadTabMedia(prefillName = false) {
       });
 
       const directUrls = [];
+      let bestActiveVideo = null;
       for (const entry of domRes || []) {
         const r = entry && entry.result;
         if (!r) continue;
         if (r.hasDrm) drmDetectedOnPage = true;
+        if (r.activeVideo && (!bestActiveVideo || r.activeVideo.score > bestActiveVideo.score)) {
+          bestActiveVideo = r.activeVideo;
+        }
         if (Array.isArray(r.found)) {
           directUrls.push(...r.found);
         }
@@ -564,6 +660,7 @@ async function loadTabMedia(prefillName = false) {
         }
       }
 
+      activeVideoInfo = bestActiveVideo;
       if (directUrls.length > 0) {
         const merged = await new Promise((resolve) => {
           chrome.runtime.sendMessage(
@@ -597,10 +694,14 @@ async function loadTabMedia(prefillName = false) {
       }
     }
 
-    // If a Drive original file gave us a real filename and the user hasn't typed one, use it
-    if (!userEditedFilename && (!filenameInput.value || /^(video|google drive)$/i.test(filenameInput.value.trim()))) {
-      const named = currentItems.find((i) => i.isDriveOriginal && i.nameHint && i.nameHint !== "Google Drive Video");
-      if (named) filenameInput.value = sanitizeBaseName(named.nameHint);
+    // Prefill Save name from the active video caption or Drive filename when the user hasn't typed one
+    if (!userEditedFilename) {
+      if (activeVideoInfo && activeVideoInfo.caption && (currentTabTitleIsGeneric || !filenameInput.value)) {
+        filenameInput.value = sanitizeBaseName(activeVideoInfo.caption);
+      } else if (!filenameInput.value || /^(video|google drive)$/i.test(filenameInput.value.trim())) {
+        const named = currentItems.find((i) => i.isDriveOriginal && i.nameHint && i.nameHint !== "Google Drive Video");
+        if (named) filenameInput.value = sanitizeBaseName(named.nameHint);
+      }
     }
 
     renderList();

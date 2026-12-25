@@ -85,7 +85,7 @@ function parseMediaPlaylist(text, baseUrl) {
       if (/SAMPLE-AES|widevine|playready|skd:\/\//i.test(line)) {
         throw new Error("DRM-protected stream cannot be downloaded.");
       }
-      throw new Error("Encrypted HLS stream — try copying the ffmpeg command instead.");
+      throw new Error("Encrypted HLS stream cannot be downloaded directly.");
     }
 
     if (line.startsWith("#EXT-X-MAP:")) {
@@ -376,11 +376,129 @@ async function runDirectDownload(id, url, filename, ext, sid) {
   }
 }
 
+async function fetchFullStreamWithProgress(url, signal, onBytes) {
+  const res = await fetch(url, { credentials: "include", signal });
+  if (!res.ok) throw new HttpError(res.status, "media");
+  const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (mime.startsWith("text/html")) {
+    throw new Error("Server returned an HTML page instead of media.");
+  }
+  const total = Number(res.headers.get("content-length")) || 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.byteLength;
+    if (onBytes) onBytes(received, total);
+  }
+  const out = new Uint8Array(received);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+// Download separate video + audio MP4 streams (e.g. Facebook, Instagram, Reddit DASH)
+// in parallel, merge them losslessly in-browser via mp4mux.js, and save as a single MP4.
+async function runMuxedMp4Download(id, videoUrl, audioUrl, filename, sid) {
+  const controller = new AbortController();
+  controllers.set(id, controller);
+  const { signal } = controller;
+
+  try {
+    send({
+      type: "OFFSCREEN_PROGRESS",
+      id,
+      status: "Downloading video & audio...",
+      percent: 0,
+      done: 0,
+      total: 0,
+    });
+
+    await allowHosts(sid, [videoUrl, audioUrl]);
+
+    let vDone = 0, vTotal = 0, aDone = 0, aTotal = 0, lastReport = 0;
+    const report = () => {
+      const now = Date.now();
+      if (now - lastReport < 150) return;
+      lastReport = now;
+      const done = vDone + aDone;
+      const total = vTotal + aTotal;
+      const mb = (done / (1024 * 1024)).toFixed(1);
+      const percent = total > 0 ? Math.min(95, Math.round((done / total) * 95)) : 0;
+      send({
+        type: "OFFSCREEN_PROGRESS",
+        id,
+        status: total > 0 ? `Downloading video & audio (${percent}%)` : `Downloading ${mb} MB...`,
+        percent,
+        done,
+        total,
+      });
+    };
+
+    const [videoBytes, audioBytes] = await Promise.all([
+      fetchFullStreamWithProgress(videoUrl, signal, (d, t) => {
+        vDone = d;
+        if (t > 0) vTotal = t;
+        report();
+      }),
+      fetchFullStreamWithProgress(audioUrl, signal, (d, t) => {
+        aDone = d;
+        if (t > 0) aTotal = t;
+        report();
+      }).catch(() => null), // if audio fails, still save video rather than failing completely
+    ]);
+
+    if (signal.aborted) {
+      send({ type: "OFFSCREEN_FAILED", id, sid, cancelled: true, error: "Cancelled" });
+      return;
+    }
+
+    send({
+      type: "OFFSCREEN_PROGRESS",
+      id,
+      status: "Merging video & audio...",
+      percent: 97,
+      done: vDone + aDone,
+      total: vTotal + aTotal,
+    });
+
+    let finalBytes = videoBytes;
+    if (audioBytes && audioBytes.byteLength > 0 && typeof muxMp4VideoAudio === "function") {
+      const muxed = muxMp4VideoAudio(videoBytes, audioBytes);
+      if (muxed && muxed.byteLength > 0) {
+        finalBytes = muxed;
+      }
+    }
+
+    const blobUrl = URL.createObjectURL(new Blob([finalBytes], { type: "video/mp4" }));
+    send({ type: "OFFSCREEN_COMPLETE", id, sid, blobUrl, filename, ext: "mp4" });
+  } catch (err) {
+    const cancelled = signal.aborted || (err && err.name === "AbortError");
+    send({
+      type: "OFFSCREEN_FAILED",
+      id,
+      sid,
+      cancelled,
+      error: cancelled ? "Cancelled" : (err && err.message ? err.message : String(err)),
+    });
+  } finally {
+    controllers.delete(id);
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || !msg.type) return;
 
   if (msg.type === "OFFSCREEN_START_HLS") {
     runHlsDownload(msg.id, msg.url, msg.filename, msg.sid);
+  } else if (msg.type === "OFFSCREEN_START_MUXED") {
+    runMuxedMp4Download(msg.id, msg.videoUrl, msg.audioUrl, msg.filename, msg.sid);
   } else if (msg.type === "OFFSCREEN_START_DIRECT") {
     runDirectDownload(msg.id, msg.url, msg.filename, msg.ext, msg.sid);
   } else if (msg.type === "OFFSCREEN_CANCEL") {

@@ -235,6 +235,18 @@ body {
   gap: 8px;
 }
 
+.media-item.active-playing {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(225, 29, 72, 0.35), 0 6px 18px rgba(225, 29, 72, 0.14);
+  background: linear-gradient(180deg, rgba(225, 29, 72, 0.08), var(--bg));
+}
+
+.badge.playing {
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
 .media-top {
   display: flex;
   align-items: center;

@@ -197,7 +197,8 @@ function parseFbcdnMedia(url, contentType) {
     fullUrl.searchParams.delete("byteend");
 
     const isAudio = ct.startsWith("audio/") || /audio|heaac|aac|opus/i.test(vencodeTag);
-    const pairKey = assetId ? `fb:${assetId}` : "";
+    // Use assetId when present; otherwise use a tab-scoped fallback key so audio still pairs
+    const pairKey = assetId ? `fb:${assetId}` : "fb:latest";
     if (isAudio) {
       return { isAudioOnly: true, pairKey, normalizedUrl: fullUrl.href };
     }
@@ -205,13 +206,13 @@ function parseFbcdnMedia(url, contentType) {
     const resMatch = vencodeTag.match(/(\d{3,4})p/i);
     const height = resMatch ? Number(resMatch[1]) : 0;
     const isDash = vencodeTag.includes("dash") || u.searchParams.has("bytestart");
-    const qualityLabel = height ? (isDash ? `${height}p` : `${height}p`) : "";
+    const qualityLabel = height ? `${height}p` : "";
 
     return {
       kind: "MP4",
       ext: "mp4",
       normalizedUrl: fullUrl.href,
-      dedupeKey: `fb:${assetId || cleanUrlBase(u.href)}:${vencodeTag || height || "mp4"}`,
+      dedupeKey: assetId ? `fb:${assetId}` : `fb:${cleanUrlBase(u.href)}`,
       pairKey,
       qualityLabel,
       height,
@@ -249,7 +250,7 @@ function parseRedditMedia(url, contentType) {
         kind: "MP4",
         ext: "mp4",
         normalizedUrl: `${u.origin}${u.pathname}`,
-        dedupeKey: `reddit:mp4:${mediaId}:${height}`,
+        dedupeKey: `reddit:mp4:${mediaId}`,
         pairKey: `reddit:${mediaId}`,
         qualityLabel: height ? `${height}p` : "",
         height,
@@ -719,14 +720,28 @@ async function addMediaItem(tabId, item) {
       (item.dedupeKey && existing.dedupeKey && existing.dedupeKey === item.dedupeKey);
     if (same) {
       let changed = false;
+      // Always bump lastActiveAt so we know which video is actively streaming right now
+      const prevActive = existing.lastActiveAt || 0;
+      existing.lastActiveAt = Date.now();
+      if (existing.lastActiveAt - prevActive > 2500) changed = true;
+
       if (item.sizeBytes > existing.sizeBytes) {
         existing.sizeBytes = item.sizeBytes;
         changed = true;
       }
-      // Refresh signed URLs (e.g. Google videoplayback) when a fresher one is observed
+      // If same assetId/mediaId reports a HIGHER resolution (ABR upshift on Facebook/Reddit),
+      // upgrade the primary URL & qualityLabel so we always download the best quality!
       if (item.dedupeKey && item.url !== existing.url) {
-        existing.url = item.url;
-        changed = true;
+        if ((item.height || 0) >= (existing.height || 0)) {
+          existing.url = item.url;
+          if (item.height > (existing.height || 0)) {
+            existing.height = item.height;
+            existing.qualityLabel = item.qualityLabel || existing.qualityLabel;
+            existing.sizeBytes = 0; // re-probe size for higher resolution
+            enrichDirectSize(tabId, existing.id, existing.url, existing.reqHeaders);
+          }
+          changed = true;
+        }
       }
       // Headers observed on the wire beat headers inferred from the DOM
       if (item.headerSource === "captured" && existing.headerSource !== "captured") {
@@ -737,6 +752,7 @@ async function addMediaItem(tabId, item) {
       if (changed) {
         sortTabMedia(tabId);
         persistTabMedia();
+        broadcastMediaUpdate(tabId);
       }
       return;
     }
@@ -744,15 +760,20 @@ async function addMediaItem(tabId, item) {
       existing.variants &&
       existing.variants.some((v) => v.url === item.url || cleanUrlBase(v.url) === itemBase)
     ) {
+      existing.lastActiveAt = Date.now();
       return;
     }
   }
 
   // Attach any previously captured paired audio track (e.g. Reddit/Facebook/Instagram DASH)
-  if (item.pairKey && !item.audioUrl && tabAudio[tabId] && tabAudio[tabId][item.pairKey]) {
-    item.audioUrl = tabAudio[tabId][item.pairKey].url;
+  if (item.pairKey && !item.audioUrl && tabAudio[tabId]) {
+    const exactAudio = tabAudio[tabId][item.pairKey];
+    const fallbackAudio = item.pairKey.startsWith("fb:") ? tabAudio[tabId]["fb:latest"] : null;
+    const audioEntry = exactAudio || (fallbackAudio && Date.now() - fallbackAudio.seenAt < 15000 ? fallbackAudio : null);
+    if (audioEntry) item.audioUrl = audioEntry.url;
   }
 
+  if (!item.lastActiveAt) item.lastActiveAt = Date.now();
   list.unshift(item);
   sortTabMedia(tabId);
   if (list.length > MAX_ITEMS_PER_TAB) {
@@ -838,16 +859,21 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (classified.isAudioOnly) {
       if (classified.pairKey) {
         if (!tabAudio[details.tabId]) tabAudio[details.tabId] = {};
-        tabAudio[details.tabId][classified.pairKey] = {
-          url: classified.normalizedUrl || details.url,
-          reqHeaders,
-        };
+        const audioUrl = classified.normalizedUrl || details.url;
+        const entry = { url: audioUrl, reqHeaders, seenAt: Date.now() };
+        tabAudio[details.tabId][classified.pairKey] = entry;
+        if (classified.pairKey.startsWith("fb:")) {
+          tabAudio[details.tabId]["fb:latest"] = entry;
+        }
         const list = tabMedia[details.tabId];
         if (Array.isArray(list)) {
           let updated = false;
           for (const m of list) {
-            if (m.pairKey === classified.pairKey && !m.audioUrl) {
-              m.audioUrl = classified.normalizedUrl || details.url;
+            const matchExact = m.pairKey === classified.pairKey;
+            const matchFbFallback =
+              classified.pairKey === "fb:latest" && m.pairKey && m.pairKey.startsWith("fb:") && !m.audioUrl;
+            if ((matchExact || matchFbFallback) && m.audioUrl !== audioUrl) {
+              m.audioUrl = audioUrl;
               updated = true;
             }
           }
@@ -1358,6 +1384,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await ensureStateLoaded();
       const item = findMediaItem(msg.tabId, msg.itemId);
       const filename = sanitizeFilename(msg.filename, msg.ext || "mp4");
+
+      // If this video has a paired separate audio track (Facebook, Instagram, Reddit DASH),
+      // download both in offscreen.js and mux them losslessly into ONE playable MP4 with sound!
+      const pairedAudio = item && item.audioUrl;
+      if (pairedAudio) {
+        let sid = null;
+        try {
+          await ensureOffscreenDocument();
+          sid = await openHeaderSession(item.reqHeaders, [msg.url, pairedAudio]);
+          const downloadId = msg.itemId || `mux-${Date.now()}`;
+          activeDownloads[downloadId] = {
+            id: downloadId,
+            tabId: msg.tabId,
+            filename: msg.filename || "video",
+            status: "Downloading video & audio...",
+            percent: 0,
+            done: 0,
+            total: 0,
+            error: "",
+            sid,
+          };
+          broadcastDownloads();
+          chrome.runtime.sendMessage(
+            {
+              type: "OFFSCREEN_START_MUXED",
+              id: downloadId,
+              videoUrl: msg.url,
+              audioUrl: pairedAudio,
+              filename: msg.filename || "video",
+              sid,
+            },
+            () => void chrome.runtime.lastError
+          );
+          sendResponse({ ok: true, muxed: true, id: downloadId, filename });
+        } catch (err) {
+          if (sid) closeHeaderSession(sid);
+          sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+        }
+        return;
+      }
+
       const sid = await openHeaderSession(item && item.reqHeaders, [msg.url]);
       const rec = {
         sid,
