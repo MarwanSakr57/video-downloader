@@ -31,7 +31,7 @@ function isGenericSiteTitle(title = "") {
   const clean = title.replace(/^\(\d+\)\s*/, "").trim().toLowerCase();
   return (
     !clean ||
-    /^(facebook|watch(\s*\|\s*facebook)?|reels?(\s*\|\s*facebook)?|video(\s*\|\s*facebook)?|instagram|x|home\s*\/\s*x|twitter|reddit|tiktok|snapchat|google drive)$/.test(
+    /^(facebook|watch(\s*\|\s*facebook)?|reels?(\s*\|\s*facebook)?|video(\s*\|\s*facebook)?|instagram|reels?\s*[•·|-]\s*instagram|x|twitter|(home|explore|following|for you)\s*\/\s*x|reddit(\s*[-–—|•·]\s*.*)?|r\/[a-z0-9_]+|tiktok(\s*[-–—|•·]\s*.*)?|snapchat|spotlight\s*\|\s*snapchat|stories\s*\|\s*snapchat|google drive)$/.test(
       clean
     )
   );
@@ -42,6 +42,9 @@ function sanitizeBaseName(raw) {
     .replace(/^\(\d+\)\s*/, "")
     .replace(/\s*-\s*Google Drive$/i, "")
     .replace(/\s*\|\s*Facebook$/i, "")
+    .replace(/\s*[•·|-]\s*Instagram$/i, "")
+    .replace(/\s*\/\s*X$/i, "")
+    .replace(/\s*:\s*r\/[a-z0-9_]+$/i, "")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
     .replace(/\s+/g, " ")
     .replace(/^[\s.]+|[\s.]+$/g, "")
@@ -116,7 +119,35 @@ function scanDomVideosInFrame() {
   const driveFiles = [];
   const seenDriveIds = new Set();
   let hasDrm = false;
-  const videos = Array.from(document.querySelectorAll("video"));
+  // Pierce open Shadow DOMs (required for Reddit <shreddit-player> and custom web components)
+  function queryAllVideosDeep(root, out = []) {
+    if (!root) return out;
+    if (root.querySelectorAll) {
+      for (const v of root.querySelectorAll("video")) out.push(v);
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) queryAllVideosDeep(el.shadowRoot, out);
+      }
+    }
+    return out;
+  }
+
+  // Climb ancestors across Shadow DOM boundaries
+  function closestDeep(el, selector) {
+    let cur = el;
+    while (cur) {
+      if (cur.nodeType === 1 && cur.matches && cur.matches(selector)) return cur;
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else {
+        const root = cur.getRootNode && cur.getRootNode();
+        cur = root && root.host ? root.host : null;
+      }
+    }
+    return null;
+  }
+
+  const videos = queryAllVideosDeep(document);
+  const host = (location.hostname || "").toLowerCase();
   const pageUrl = location.href.split("#")[0];
   const pageOrigin = /^https?:/.test(location.protocol) ? location.origin : "";
 
@@ -174,15 +205,15 @@ function scanDomVideosInFrame() {
     const cleanText = (s) =>
       String(s || "")
         .replace(/[\r\n\t]+/g, " ")
-        .replace(/\s*\.\.\.\s*see more$/i, "")
-        .replace(/\s*see more$/i, "")
+        .replace(/\s*\.\.\.\s*(see more|more)$/i, "")
+        .replace(/\s*(see more|less)$/i, "")
         .replace(/\s+/g, " ")
         .trim();
 
     const isUiNoise = (s) => {
       if (!s || s.length < 3) return true;
       if (
-        /^(facebook|watch|reels?|play|pause|mute|unmute|video|like|comment|share|follow|following|join|sponsored|suggested for you|most relevant|all reactions:?|live|original audio|see more|see less|hide|more|close|back|next|previous|\d+\s*[smhdw]|\d+:\d+(\s*\/\s*\d+:\d+)?|\d+\s*(mins?|hrs?|hours?|days?|weeks?|views?|likes?|comments?|shares?))$/i.test(
+        /^(facebook|watch|reels?|instagram|reddit|tiktok|snapchat|spotlight|play|pause|mute|unmute|audio|audio is muted|video|like|comment|share|save|follow|following|join|sponsored|promoted|suggested for you|most relevant|all reactions:?|live|original audio|see more|see less|more|hide|close|back|next|previous|verified|verified account|\d+\s*[smhdw]|\d+:\d+(\s*\/\s*\d+:\d+)?|[\d.,]+[km]?\s*(mins?|hrs?|hours?|days?|weeks?|views?|likes?|comments?|shares?|upvotes?))$/i.test(
           s
         )
       ) {
@@ -197,25 +228,103 @@ function scanDomVideosInFrame() {
 
     const trimLabel = (s) => s.slice(0, 75).trim();
 
-    // Walk up the DOM to find the enclosing post/article container (Facebook, X, Reddit, Instagram, etc.)
-    let container = v.closest(
+    // --- Site-specific high-accuracy extractors ---
+
+    // 1. Reddit (Shreddit web components + classic/new Reddit)
+    if (host.includes("reddit.com")) {
+      const post = closestDeep(v, 'shreddit-post, [data-testid="post-container"], article');
+      if (post) {
+        const attrTitle = cleanText(post.getAttribute && post.getAttribute("post-title"));
+        if (!isUiNoise(attrTitle)) return trimLabel(attrTitle);
+        for (const sel of ['[slot="title"]', 'a[slot="full-post-link"]', 'h1', 'h3']) {
+          const n = post.querySelector(sel);
+          const t = cleanText(n && n.textContent);
+          if (!isUiNoise(t)) return trimLabel(t);
+        }
+        const author = cleanText(post.getAttribute && post.getAttribute("author"));
+        const sub = cleanText(post.getAttribute && post.getAttribute("subreddit-prefixed-name"));
+        if (!isUiNoise(author)) return trimLabel(sub ? `${author} (${sub})` : author);
+      }
+    }
+
+    // 2. Instagram (Feed posts, Reels, Stories)
+    if (host.includes("instagram.com")) {
+      let igBox = closestDeep(v, 'article, [role="dialog"], section, main');
+      // For Reels feed, walk up to the individual reel slide container (not the entire feed)
+      if (!igBox || igBox.tagName === "MAIN" || igBox.tagName === "SECTION") {
+        let el = v;
+        for (let d = 0; d < 10 && el; d++) {
+          const p = el.parentElement || (el.getRootNode && el.getRootNode().host);
+          if (!p || p.tagName === "MAIN" || p.tagName === "BODY") break;
+          const vidsInside = p.querySelectorAll ? p.querySelectorAll("video").length : 0;
+          if (vidsInside > 1) break;
+          el = p;
+        }
+        if (el && el !== v) igBox = el;
+      }
+      if (igBox) {
+        // Caption first: h1 or multi-word span/div[dir="auto"] outside nav/header/buttons
+        for (const sel of ['h1', 'span[dir="auto"]', 'div[dir="auto"]']) {
+          for (const n of igBox.querySelectorAll(sel)) {
+            if (n.closest("video, header, nav, button, [role='button']")) continue;
+            const t = cleanText(n.textContent);
+            if (!isUiNoise(t) && t.length >= 6 && /\s/.test(t)) return trimLabel(t);
+          }
+        }
+        // Poster username fallback (first profile link like /username/)
+        for (const a of igBox.querySelectorAll('a[href^="/"]')) {
+          const href = a.getAttribute("href") || "";
+          if (/^\/(explore|reels?|p|direct|accounts|stories|tags|audio)\b/i.test(href)) continue;
+          const t = cleanText(a.textContent);
+          if (!isUiNoise(t) && t.length >= 2) return trimLabel(t);
+        }
+      }
+    }
+
+    // 3. X / Twitter
+    if (host.includes("x.com") || host.includes("twitter.com")) {
+      const tweet = closestDeep(v, 'article[data-testid="tweet"], article');
+      if (tweet) {
+        const txt = tweet.querySelector('[data-testid="tweetText"]');
+        const t = cleanText(txt && txt.textContent);
+        if (!isUiNoise(t)) return trimLabel(t);
+        const user = tweet.querySelector('[data-testid="User-Name"] span');
+        const u = cleanText(user && user.textContent);
+        if (!isUiNoise(u)) return trimLabel(u);
+      }
+    }
+
+    // 4. TikTok
+    if (host.includes("tiktok.com")) {
+      const item = closestDeep(v, '[data-e2e="recommend-list-item-container"], [data-e2e="browse-video"], article');
+      if (item) {
+        for (const sel of ['[data-e2e="video-desc"]', '[data-e2e="browse-video-desc"]', '[data-e2e="video-author-uniqueid"]', '[data-e2e="browse-username"]']) {
+          const n = item.querySelector(sel);
+          const t = cleanText(n && n.textContent);
+          if (!isUiNoise(t)) return trimLabel(t);
+        }
+      }
+    }
+
+    // 5. Facebook & general embed sites (Caption -> Poster -> Group/Heading)
+    let container = closestDeep(
+      v,
       '[role="article"], article, shreddit-post, [role="dialog"], [data-pagelet*="FeedUnit"], [data-pagelet*="Watch"], [data-pagelet*="Reel"]'
     );
     if (!container) {
-      let el = v.parentElement;
+      let el = v.parentElement || (v.getRootNode && v.getRootNode().host);
       for (let depth = 0; depth < 8 && el; depth++) {
         if (el.innerText && el.innerText.trim().length > 12) {
           container = el;
-          if (el.getBoundingClientRect().height > 260) break;
+          if (el.getBoundingClientRect && el.getBoundingClientRect().height > 260) break;
         }
-        el = el.parentElement;
+        el = el.parentElement || (el.getRootNode && el.getRootNode().host);
       }
     }
 
     if (container) {
-      // Tier 1a: Explicit post caption / title selectors (beats group/poster headings)
-      const redditTitle = cleanText(container.getAttribute && container.getAttribute("post-title"));
-      if (!isUiNoise(redditTitle)) return trimLabel(redditTitle);
+      const postTitleAttr = cleanText(container.getAttribute && container.getAttribute("post-title"));
+      if (!isUiNoise(postTitleAttr)) return trimLabel(postTitleAttr);
 
       const captionSelectors = [
         '[data-ad-preview="message"]',
@@ -226,17 +335,15 @@ function scanDomVideosInFrame() {
         'figcaption',
       ];
       for (const sel of captionSelectors) {
-        const nodes = container.querySelectorAll(sel);
-        for (const n of nodes) {
+        for (const n of container.querySelectorAll(sel)) {
           if (n.closest("video") || n.querySelector("video")) continue;
           const t = cleanText(n.textContent);
           if (!isUiNoise(t) && t.length >= 5) return trimLabel(t);
         }
       }
 
-      // Tier 1b: Body caption text (div/span[dir="auto"] NOT inside headings, links, buttons, or comments)
-      const bodyNodes = container.querySelectorAll('div[dir="auto"], span[dir="auto"], p');
-      for (const n of bodyNodes) {
+      // Body caption text (div/span[dir="auto"] NOT inside headings, links, buttons, or comments)
+      for (const n of container.querySelectorAll('div[dir="auto"], span[dir="auto"], p')) {
         if (
           n.closest("video") ||
           n.querySelector("video") ||
@@ -245,13 +352,12 @@ function scanDomVideosInFrame() {
           continue;
         }
         const t = cleanText(n.textContent);
-        // Require at least 2 words so we pick a real caption rather than a stray UI label
         if (!isUiNoise(t) && t.length >= 8 && /\s/.test(t)) {
           return trimLabel(t);
         }
       }
 
-      // Tier 2: Poster / author name (or group name as final fallback when the video has no caption)
+      // Poster / author name -> Group / heading fallback
       const authorSelectors = [
         '[data-testid="User-Name"]',
         'h3 a[role="link"]',
@@ -264,8 +370,7 @@ function scanDomVideosInFrame() {
         'strong',
       ];
       for (const sel of authorSelectors) {
-        const nodes = container.querySelectorAll(sel);
-        for (const n of nodes) {
+        for (const n of container.querySelectorAll(sel)) {
           if (n.closest("video") || n.closest("[aria-label*='Comment' i]")) continue;
           const t = cleanText(n.textContent);
           if (!isUiNoise(t)) return trimLabel(t);
@@ -362,8 +467,9 @@ function renderList() {
     let bestScore = -1;
     for (const it of pool) {
       const recency = it.lastActiveAt || it.detectedAt || 0;
+      const itemHeight = it.height || (it.variants && it.variants[0] && it.variants[0].height) || 0;
       const heightBonus =
-        activeVideoInfo && activeVideoInfo.height && it.height === activeVideoInfo.height ? 5000 : 0;
+        activeVideoInfo && activeVideoInfo.height && itemHeight === activeVideoInfo.height ? 5000 : 0;
       const audioBonus = it.audioUrl || it.muxed !== false ? 1000 : 0;
       const score = recency + heightBonus + audioBonus;
       if (score > bestScore) {
@@ -371,7 +477,7 @@ function renderList() {
         bestItem = it;
       }
     }
-    if (bestItem && (activeVideoInfo || currentItems.length > 1)) {
+    if (bestItem && (activeVideoInfo || currentItems.length >= 1)) {
       nowPlayingId = bestItem.id;
     }
   }
@@ -739,7 +845,7 @@ async function loadTabMedia(prefillName = false) {
 
     // Prefill Save name from the active video caption or Drive filename when the user hasn't typed one
     if (!userEditedFilename) {
-      if (activeVideoInfo && activeVideoInfo.caption && (currentTabTitleIsGeneric || !filenameInput.value)) {
+      if (activeVideoInfo && activeVideoInfo.caption) {
         filenameInput.value = sanitizeBaseName(activeVideoInfo.caption);
       } else if (!filenameInput.value || /^(video|google drive)$/i.test(filenameInput.value.trim())) {
         const named = currentItems.find((i) => i.isDriveOriginal && i.nameHint && i.nameHint !== "Google Drive Video");
