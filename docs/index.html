@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Downloader — Embedded MP4, WebM, HLS &amp; Google Drive Extension</title>
+  <meta name="description" content="Detect and download non-DRM embedded videos (MP4, WebM, HLS, and Google Drive) in highest quality with live size estimates and zero 403 errors. 100% local for Edge, Chrome, and Brave." />
+  <link rel="icon" type="image/png" href="icon128.png" />
+  <style>
+    :root {
+      --bg: #0c070a;
+      --surface: #171014;
+      --surface-2: #22171d;
+      --border: #2e1e26;
+      --border-hover: #472c39;
+      --text: #fdf2f4;
+      --muted: #b89ea6;
+      --rose: #e11d48;
+      --orange: #f97316;
+      --accent-glow: rgba(225, 29, 72, 0.36);
+      --success: #10b981;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    .bg-glow {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      background:
+        radial-gradient(650px circle at 20% 10%, rgba(225, 29, 72, 0.16), transparent 65%),
+        radial-gradient(600px circle at 80% 15%, rgba(249, 115, 22, 0.13), transparent 65%);
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 0 22px;
+    }
+
+    /* Navbar */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(14px);
+      background: rgba(12, 7, 10, 0.8);
+      border-bottom: 1px solid rgba(46, 30, 38, 0.75);
+    }
+
+    .nav-inner {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 15.5px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand img {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      box-shadow: 0 4px 12px var(--accent-glow);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 500;
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .nav-gh {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text) !important;
+      font-size: 13px !important;
+      font-weight: 600 !important;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .nav-gh:hover {
+      border-color: var(--border-hover);
+      background: var(--surface-2);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      text-align: center;
+    }
+
+    .hero-logo-wrap {
+      display: inline-flex;
+      padding: 10px;
+      border-radius: 26px;
+      background: linear-gradient(135deg, rgba(225, 29, 72, 0.24), rgba(249, 115, 22, 0.18));
+      border: 1px solid rgba(244, 63, 94, 0.3);
+      box-shadow: 0 18px 44px rgba(225, 29, 72, 0.28);
+      margin-bottom: 24px;
+    }
+
+    .hero-logo {
+      width: 76px;
+      height: 76px;
+      border-radius: 18px;
+      display: block;
+    }
+
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 50px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.12;
+      max-width: 780px;
+      margin: 0 auto 16px;
+    }
+
+    .gradient-text {
+      background: linear-gradient(135deg, #fb7185, #fb923c);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero-sub {
+      font-size: 17px;
+      color: var(--muted);
+      max-width: 600px;
+      margin: 0 auto 30px;
+    }
+
+    .cta-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 26px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--rose), var(--orange));
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 15.5px;
+      font-weight: 700;
+      box-shadow: 0 10px 28px var(--accent-glow);
+      transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.08);
+      transform: translateY(-2px);
+      box-shadow: 0 14px 34px rgba(225, 29, 72, 0.45);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 14px 20px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 14.5px;
+      font-weight: 600;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-hover);
+      background: var(--surface-2);
+    }
+
+    .meta-pills {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 44px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    /* Popup Preview Mockup */
+    .mockup-shell {
+      max-width: 440px;
+      margin: 0 auto;
+      padding: 18px;
+      border-radius: 18px;
+      background: #140d11;
+      border: 1px solid #35212b;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+      text-align: left;
+    }
+
+    .mock-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      color: #6ee7b7;
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
+    .mock-card {
+      padding: 13px;
+      border-radius: 12px;
+      background: #1e1419;
+      border: 1px solid #35212b;
+    }
+
+    .mock-badges {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .mock-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(225, 29, 72, 0.2);
+      color: #fb7185;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    .mock-meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .mock-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 10px;
+    }
+
+    .mock-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mock-select {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: #140d11;
+      border: 1px solid #472c39;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .mock-dl-btn {
+      flex: 1;
+      text-align: center;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--rose), var(--orange));
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 700;
+      box-shadow: 0 4px 14px var(--accent-glow);
+    }
+
+    .mock-ff-btn {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #140d11;
+      border: 1px solid #472c39;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .mockup-caption {
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Sections */
+    section {
+      padding: 56px 0;
+    }
+
+    .section-head {
+      text-align: center;
+      margin-bottom: 34px;
+    }
+
+    .section-kicker {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #fb923c;
+      margin-bottom: 8px;
+    }
+
+    .section-head h2 {
+      font-size: clamp(24px, 3.4vw, 32px);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+
+    .section-head p {
+      color: var(--muted);
+      font-size: 15px;
+    }
+
+    /* Steps */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+
+    .step-card {
+      padding: 24px 22px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .step-card:hover {
+      border-color: rgba(244, 63, 94, 0.5);
+      transform: translateY(-2px);
+    }
+
+    .step-num {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--rose), var(--orange));
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .step-card h3 {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .step-card p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .copy-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .copy-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: #e2c7cf;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .copy-chip:hover {
+      border-color: var(--orange);
+      color: #ffffff;
+    }
+
+    .copy-chip.copied {
+      border-color: var(--success);
+      color: var(--success);
+    }
+
+    /* Features */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .feat-card {
+      padding: 22px;
+      border-radius: 15px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .feat-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: rgba(225, 29, 72, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.25);
+      color: #fb7185;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 4px;
+    }
+
+    .feat-card h3 {
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .feat-card p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #fda4af;
+    }
+
+    /* FAQ */
+    .faq-list {
+      max-width: 740px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    details {
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 15px 18px;
+    }
+
+    summary {
+      font-size: 14.5px;
+      font-weight: 600;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary::after {
+      content: "+";
+      font-size: 18px;
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    details[open] summary::after {
+      content: "−";
+      color: var(--orange);
+    }
+
+    details p {
+      margin-top: 10px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 32px;
+      padding: 28px 0 40px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    footer a {
+      color: #fb923c;
+      text-decoration: none;
+    }
+
+    footer a:hover {
+      text-decoration: underline;
+    }
+
+    @media (max-width: 820px) {
+      .steps-grid,
+      .features-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .nav-links a:not(.nav-gh) {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="nav">
+    <div class="container nav-inner">
+      <a href="#" class="brand">
+        <img src="icon128.png" alt="Video Downloader logo" />
+        <span>Video Downloader</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#install">Install</a>
+        <a href="#features">Features</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/MarwanSakr57/video-downloader" target="_blank" rel="noopener" class="nav-gh">
+          GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-logo-wrap">
+          <img src="icon128.png" alt="Video Downloader" class="hero-logo" />
+        </div>
+
+        <h1>
+          Download Embedded Videos <br />
+          <span class="gradient-text">in Highest Quality.</span>
+        </h1>
+
+        <p class="hero-sub">
+          Capture MP4, WebM, HLS streams, and Google Drive videos directly from your browser — with live size estimates, custom filenames, and zero 403 embed errors.
+        </p>
+
+        <div class="cta-group">
+          <a
+            class="btn-primary"
+            href="https://github.com/MarwanSakr57/video-downloader/releases/download/v1.1.0/video-downloader-v1.1.0.zip"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            Download Extension (.zip)
+          </a>
+          <a class="btn-secondary" href="#install">
+            How to Install (30s)
+          </a>
+        </div>
+
+        <div class="meta-pills">
+          <span class="pill"><span class="dot"></span> v1.1.0 · Manifest V3</span>
+          <span class="pill">Edge · Chrome · Brave</span>
+          <span class="pill">100% Local · Zero Tracking</span>
+        </div>
+
+        <div class="mockup-shell" aria-label="Preview of the Video Downloader popup">
+          <div class="mock-status">
+            <span class="dot" style="width:7px;height:7px;border-radius:50%;background:#10b981;display:inline-block;"></span>
+            1 video detected
+          </div>
+          <div class="mock-card">
+            <div class="mock-badges">
+              <span class="mock-badge">HLS</span>
+              <span class="mock-meta">~142.4 MB · 12:08 · 4 qualities</span>
+            </div>
+            <div class="mock-title">Lecture 04 — Systems Architecture</div>
+            <div class="mock-controls">
+              <span class="mock-select">1080p60 · 6.5 Mbps ▾</span>
+              <span class="mock-dl-btn">Download (~142.4 MB)</span>
+              <span class="mock-ff-btn">ffmpeg</span>
+            </div>
+          </div>
+        </div>
+        <p class="mockup-caption">Auto-selects the highest resolution &amp; bitrate and estimates exact file size before downloading.</p>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Quick Setup</span>
+          <h2>Install in 30 Seconds</h2>
+          <p>No store account or technical setup required — works on Edge, Chrome, and Brave.</p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card">
+            <span class="step-num">1</span>
+            <h3>Download &amp; Unzip</h3>
+            <p>
+              Click <strong>Download Extension (.zip)</strong> above and extract it into a permanent folder on your computer.
+            </p>
+          </div>
+
+          <div class="step-card">
+            <span class="step-num">2</span>
+            <h3>Enable Developer Mode</h3>
+            <p>
+              Open your browser's extensions page and toggle <strong>Developer mode</strong> ON (click to copy):
+            </p>
+            <div class="copy-row">
+              <button type="button" class="copy-chip" data-copy="edge://extensions">edge://extensions</button>
+              <button type="button" class="copy-chip" data-copy="chrome://extensions">chrome://extensions</button>
+            </div>
+          </div>
+
+          <div class="step-card">
+            <span class="step-num">3</span>
+            <h3>Load Unpacked</h3>
+            <p>
+              Click <strong>Load unpacked</strong>, select the unzipped folder, pin the icon, press <strong>Play</strong> on any video, and click <strong>Download</strong>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Built for Reliability</span>
+          <h2>Engineered for Real Embed Players</h2>
+          <p>Handles modern HLS CDNs, embed-only headers, and Google Drive seamlessly.</p>
+        </div>
+
+        <div class="features-grid">
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+              </svg>
+            </div>
+            <h3>Best Resolution &amp; Bitrate</h3>
+            <p>Parses HLS master playlists and sorts by resolution, peak/average bitrate, and frame rate so the sharpest stream is always selected first.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              </svg>
+            </div>
+            <h3>Embed-Only 403 Header Replay</h3>
+            <p>Captures the player's <code>Referer</code> and <code>Origin</code> and replays them via scoped Manifest V3 <code>declarativeNetRequest</code> session rules.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+            </div>
+            <h3>Live Size Estimates</h3>
+            <p>Shows exact sizes for direct videos and measures real VBR segment sizes via parallel <code>HEAD</code> sampling for HLS before you download.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+              </svg>
+            </div>
+            <h3>Exact Custom Save Names</h3>
+            <p>Enforces your chosen filename with <code>onDeterminingFilename</code> so browser blob UUIDs and server headers never rename your file.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </div>
+            <h3>Google Drive Support</h3>
+            <p>Detects standalone and embedded Google Drive videos, probes the untouched Original file (including large-file confirmation), and supports multi-account sessions.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-icon">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5" />
+                <line x1="12" y1="19" x2="20" y2="19" />
+              </svg>
+            </div>
+            <h3>Lossless Optimization &amp; ffmpeg</h3>
+            <p>Strips MPEG-TS null stuffing packets (<code>PID 0x1FFF</code>) losslessly during HLS stitching and copies ready-to-run <code>ffmpeg -c copy -movflags +faststart</code> commands.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">FAQ</span>
+          <h2>Common Questions</h2>
+        </div>
+
+        <div class="faq-list">
+          <details>
+            <summary>Is it safe? Does it send my videos or data anywhere?</summary>
+            <p>100% local. Streams are fetched and stitched directly inside your browser with zero external servers and zero analytics. The full source code is open on GitHub.</p>
+          </details>
+          <details>
+            <summary>Which browsers are supported?</summary>
+            <p>Any Chromium-based desktop browser — including <strong>Microsoft Edge</strong>, <strong>Google Chrome</strong>, <strong>Brave</strong>, <strong>Opera</strong>, and <strong>Arc</strong>.</p>
+          </details>
+          <details>
+            <summary>Does it work on DRM sites (Netflix, Disney+) or YouTube?</summary>
+            <p>No. This extension is built strictly for non-DRM embedded videos (MP4, WebM, HLS, and Google Drive). DRM-encrypted streams (Widevine/PlayReady) and YouTube's SABR/anti-bot streams are not supported.</p>
+          </details>
+          <details>
+            <summary>Why do I have to unzip and click "Load unpacked"?</summary>
+            <p>Chrome and Edge only allow 1-click installs from their official web stores. Loading unpacked takes 30 seconds once and works permanently without needing store approval.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <p>
+        Built by <a href="https://github.com/MarwanSakr57" target="_blank" rel="noopener">MarwanSakr57</a> ·
+        <a href="https://github.com/MarwanSakr57/video-downloader" target="_blank" rel="noopener">Source on GitHub</a> ·
+        <a href="https://github.com/MarwanSakr57/video-downloader/releases/latest" target="_blank" rel="noopener">Latest Release</a>
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".copy-chip").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = btn.getAttribute("data-copy");
+        try {
+          await navigator.clipboard.writeText(text);
+          const orig = btn.textContent;
+          btn.textContent = "Copied!";
+          btn.classList.add("copied");
+          setTimeout(() => {
+            btn.textContent = orig;
+            btn.classList.remove("copied");
+          }, 1400);
+        } catch (_) {}
+      });
+    });
+  </script>
+</body>
+</html>
