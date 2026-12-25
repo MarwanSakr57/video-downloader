@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Detect and download non-DRM embedded videos (MP4, WebM, HLS) from the current tab.",
   "permissions": [
     "activeTab",
@@ -9,7 +9,8 @@
     "storage",
     "webRequest",
     "downloads",
-    "offscreen"
+    "offscreen",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {

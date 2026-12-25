@@ -15,9 +15,46 @@ function resolveUrl(rel, base) {
   }
 }
 
+class HttpError extends Error {
+  constructor(status, what) {
+    super(describeHttpError(status, what));
+    this.status = status;
+  }
+}
+
+function describeHttpError(status, what) {
+  if (status === 401 || status === 403) {
+    return (
+      `HTTP ${status} fetching ${what}: the server refused the request (embed-only / hotlink protection ` +
+      `or an expired signed link). Reload the page, press Play, then download again.`
+    );
+  }
+  return `HTTP ${status} fetching ${what}`;
+}
+
+// Ask the service worker to extend this download's header rule to new hosts *before* we hit
+// them, so the embed player's Referer/Origin is replayed on every CDN the stream touches.
+async function allowHosts(sid, urls) {
+  if (!sid) return;
+  const byHost = new Map();
+  for (const u of urls) {
+    if (!u) continue;
+    try {
+      const host = new URL(u).hostname;
+      if (!byHost.has(host)) byHost.set(host, u);
+    } catch (_) {}
+  }
+  if (byHost.size === 0) return;
+  try {
+    await chrome.runtime.sendMessage({ type: "HEADER_SESSION_ADD_HOSTS", sid, urls: [...byHost.values()] });
+  } catch (_) {
+    // Catch-all rule still covers extension-initiated requests
+  }
+}
+
 async function fetchText(url, signal) {
   const res = await fetch(url, { credentials: "include", signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching playlist`);
+  if (!res.ok) throw new HttpError(res.status, "playlist");
   return await res.text();
 }
 
@@ -25,10 +62,12 @@ async function fetchBytesWithRetry(url, signal, retries = 1) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await fetch(url, { credentials: "include", signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new HttpError(res.status, "video segment");
       return new Uint8Array(await res.arrayBuffer());
     } catch (err) {
       if (signal.aborted || attempt === retries) throw err;
+      // 404/410 will not heal on retry; 401/403 may (redirect host just got whitelisted)
+      if (err instanceof HttpError && (err.status === 404 || err.status === 410)) throw err;
       await new Promise((r) => setTimeout(r, 350));
     }
   }
@@ -91,7 +130,7 @@ function pickBestVariantFromMaster(text, baseUrl) {
   return variants.length > 0 ? variants[0].url : "";
 }
 
-async function runHlsDownload(id, playlistUrl, filename) {
+async function runHlsDownload(id, playlistUrl, filename, sid) {
   const controller = new AbortController();
   controllers.set(id, controller);
   const { signal } = controller;
@@ -117,6 +156,7 @@ async function runHlsDownload(id, playlistUrl, filename) {
       const bestUrl = pickBestVariantFromMaster(text, activeUrl);
       if (!bestUrl) throw new Error("No playable variants found in playlist.");
       activeUrl = bestUrl;
+      await allowHosts(sid, [activeUrl]);
       text = await fetchText(activeUrl, signal);
     }
 
@@ -124,6 +164,7 @@ async function runHlsDownload(id, playlistUrl, filename) {
     if (segments.length === 0) {
       throw new Error("No video segments found in playlist.");
     }
+    await allowHosts(sid, [initMapUrl, ...segments]);
 
     const total = segments.length;
     const chunks = new Array(total);
@@ -168,7 +209,7 @@ async function runHlsDownload(id, playlistUrl, filename) {
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     if (signal.aborted) {
-      send({ type: "OFFSCREEN_FAILED", id, cancelled: true, error: "Cancelled" });
+      send({ type: "OFFSCREEN_FAILED", id, sid, cancelled: true, error: "Cancelled" });
       return;
     }
 
@@ -192,6 +233,7 @@ async function runHlsDownload(id, playlistUrl, filename) {
     send({
       type: "OFFSCREEN_COMPLETE",
       id,
+      sid,
       blobUrl,
       filename,
       ext,
@@ -201,6 +243,77 @@ async function runHlsDownload(id, playlistUrl, filename) {
     send({
       type: "OFFSCREEN_FAILED",
       id,
+      sid,
+      cancelled,
+      error: cancelled ? "Cancelled" : (err && err.message ? err.message : String(err)),
+    });
+  } finally {
+    controllers.delete(id);
+  }
+}
+
+// Fallback for direct files the CDN refused to chrome.downloads: fetch here (header rules are
+// guaranteed to apply to extension-page fetches), stream with progress, save as a Blob.
+async function runDirectDownload(id, url, filename, ext, sid) {
+  const controller = new AbortController();
+  controllers.set(id, controller);
+  const { signal } = controller;
+
+  try {
+    send({ type: "OFFSCREEN_PROGRESS", id, status: "Retrying with player headers...", percent: 0, done: 0, total: 0 });
+
+    const res = await fetch(url, { credentials: "include", signal });
+    if (!res.ok) throw new HttpError(res.status, "video");
+    if (res.url && res.url !== url) await allowHosts(sid, [res.url]);
+
+    const total = Number(res.headers.get("content-length")) || 0;
+    const mime = (res.headers.get("content-type") || "video/mp4").split(";")[0].trim();
+    const reader = res.body.getReader();
+    // Fold chunks into Blob parts every ~32 MB so Chrome's blob storage can page large
+    // videos to disk instead of holding the whole file in this document's JS heap.
+    const FLUSH_BYTES = 32 * 1024 * 1024;
+    const parts = [];
+    let pending = [];
+    let pendingBytes = 0;
+    let received = 0;
+    let lastReport = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending.push(value);
+      pendingBytes += value.byteLength;
+      received += value.byteLength;
+      if (pendingBytes >= FLUSH_BYTES) {
+        parts.push(new Blob(pending));
+        pending = [];
+        pendingBytes = 0;
+      }
+      const now = Date.now();
+      if (now - lastReport > 150) {
+        lastReport = now;
+        const mb = (received / (1024 * 1024)).toFixed(1);
+        const percent = total ? Math.min(99, Math.round((received / total) * 100)) : 0;
+        send({
+          type: "OFFSCREEN_PROGRESS",
+          id,
+          status: total ? `Downloading ${mb} MB (${percent}%)` : `Downloading ${mb} MB`,
+          percent,
+          done: received,
+          total,
+        });
+      }
+    }
+
+    if (pending.length) parts.push(new Blob(pending));
+    const blobUrl = URL.createObjectURL(new Blob(parts, { type: mime }));
+    send({ type: "OFFSCREEN_COMPLETE", id, sid, blobUrl, filename, ext: ext || "mp4" });
+  } catch (err) {
+    const cancelled = signal.aborted || (err && err.name === "AbortError");
+    send({
+      type: "OFFSCREEN_FAILED",
+      id,
+      sid,
       cancelled,
       error: cancelled ? "Cancelled" : (err && err.message ? err.message : String(err)),
     });
@@ -213,8 +326,10 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || !msg.type) return;
 
   if (msg.type === "OFFSCREEN_START_HLS") {
-    runHlsDownload(msg.id, msg.url, msg.filename);
-  } else if (msg.type === "OFFSCREEN_CANCEL_HLS") {
+    runHlsDownload(msg.id, msg.url, msg.filename, msg.sid);
+  } else if (msg.type === "OFFSCREEN_START_DIRECT") {
+    runDirectDownload(msg.id, msg.url, msg.filename, msg.ext, msg.sid);
+  } else if (msg.type === "OFFSCREEN_CANCEL") {
     const ctrl = controllers.get(msg.id);
     if (ctrl) ctrl.abort();
   } else if (msg.type === "OFFSCREEN_REVOKE_URL" && msg.blobUrl) {

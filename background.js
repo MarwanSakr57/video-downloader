@@ -1,3 +1,5 @@
+importScripts("netrules.js");
+
 const BADGE_COLOR = "#e11d48";
 const MAX_ITEMS_PER_TAB = 25;
 const MIN_DIRECT_VIDEO_BYTES = 120 * 1024; // skip tiny probe/chunk files < 120 KB
@@ -194,8 +196,11 @@ function parseM3u8Text(text, baseUrl) {
   };
 }
 
-async function enrichHlsItem(tabId, itemId, url) {
+async function enrichHlsItem(tabId, itemId, url, reqHeaders) {
+  let sid = null;
   try {
+    // Same embed-only protection applies to the playlist probe, so replay player headers here too
+    sid = await openHeaderSession(reqHeaders, [url]);
     const res = await fetch(url, { credentials: "include" });
     if (!res.ok) return;
     const text = await res.text();
@@ -223,7 +228,9 @@ async function enrichHlsItem(tabId, itemId, url) {
     persistTabMedia();
     broadcastMediaUpdate(tabId);
   } catch (_) {
-    // Some CDNs require specific headers; keep the item listed with Copy URL/ffmpeg fallback
+    // Keep the item listed with Copy URL/ffmpeg fallback
+  } finally {
+    if (sid) closeHeaderSession(sid);
   }
 }
 
@@ -247,10 +254,18 @@ async function addMediaItem(tabId, item) {
   // Skip if this URL is already a child variant of an existing HLS master playlist
   for (const existing of list) {
     if (existing.url === item.url) {
+      let changed = false;
       if (item.sizeBytes > existing.sizeBytes) {
         existing.sizeBytes = item.sizeBytes;
-        persistTabMedia();
+        changed = true;
       }
+      // Headers observed on the wire beat headers inferred from the DOM
+      if (item.headerSource === "captured" && existing.headerSource !== "captured") {
+        existing.reqHeaders = item.reqHeaders;
+        existing.headerSource = "captured";
+        changed = true;
+      }
+      if (changed) persistTabMedia();
       return;
     }
     if (existing.variants && existing.variants.some((v) => v.url === item.url)) {
@@ -268,8 +283,57 @@ async function addMediaItem(tabId, item) {
   broadcastMediaUpdate(tabId);
 
   if (item.kind === "HLS") {
-    enrichHlsItem(tabId, item.id, item.url);
+    enrichHlsItem(tabId, item.id, item.url, item.reqHeaders);
   }
+}
+
+function findMediaItem(tabId, itemId) {
+  const list = tabMedia[tabId];
+  return (list && list.find((m) => m.id === itemId)) || null;
+}
+
+// ---------------------------------------------------------------------------
+// Capture the exact Referer/Origin the embed player sends for each media request.
+// Embed-only CDNs validate these; we replay them at download time (see netrules.js).
+// "extraHeaders" is required for Chrome to expose Referer to webRequest.
+// ---------------------------------------------------------------------------
+const capturedReqHeaders = new Map(); // requestId -> { referer, origin }
+const MAX_CAPTURED = 1000;
+const CAPTURE_FILTER = { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "object", "other"] };
+
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0) return; // our own downloads run with tabId -1
+    capturedReqHeaders.set(details.requestId, {
+      referer: getHeader(details.requestHeaders, "referer"),
+      origin: getHeader(details.requestHeaders, "origin"),
+    });
+    if (capturedReqHeaders.size > MAX_CAPTURED) {
+      capturedReqHeaders.delete(capturedReqHeaders.keys().next().value);
+    }
+  },
+  CAPTURE_FILTER,
+  ["requestHeaders", "extraHeaders"]
+);
+
+const forgetCapturedHeaders = (details) => capturedReqHeaders.delete(details.requestId);
+chrome.webRequest.onCompleted.addListener(forgetCapturedHeaders, CAPTURE_FILTER);
+chrome.webRequest.onErrorOccurred.addListener(forgetCapturedHeaders, CAPTURE_FILTER);
+
+// Fallback when the request headers were not observed (e.g. worker restarted mid-request).
+// Under the default strict-origin-when-cross-origin policy a cross-origin player sends its origin.
+function inferHeadersFromInitiator(initiator, url, type) {
+  if (!initiator || initiator === "null" || !/^https?:\/\//i.test(initiator)) {
+    return { referer: "", origin: "" };
+  }
+  let crossOrigin = true;
+  try {
+    crossOrigin = new URL(url).origin !== initiator;
+  } catch (_) {}
+  return {
+    referer: `${initiator}/`,
+    origin: type === "xmlhttprequest" && crossOrigin ? initiator : "",
+  };
 }
 
 chrome.webRequest.onHeadersReceived.addListener(
@@ -288,6 +352,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
+    const captured = capturedReqHeaders.get(details.requestId);
+    const reqHeaders = normalizeReqHeaders(
+      captured || inferHeadersFromInitiator(details.initiator, details.url, details.type)
+    );
+
     const item = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       url: details.url,
@@ -300,6 +369,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       durationSec: 0,
       segmentCount: 0,
       drmProtected: false,
+      reqHeaders,
+      headerSource: captured ? "captured" : "inferred",
       detectedAt: Date.now(),
     };
 
@@ -369,6 +440,110 @@ function sanitizeFilename(raw, ext) {
   return `${base || "video"}.${ext || "mp4"}`;
 }
 
+// ---------------------------------------------------------------------------
+// Direct (MP4/WebM) downloads: chrome.downloads is preferred (streams to disk, resumable).
+// If the server still answers 401/403, retry once through the offscreen document, where
+// fetch() is guaranteed to pass through our header rules, then save the result as a Blob.
+// Records live in storage.session so a service-worker restart mid-download is harmless.
+// ---------------------------------------------------------------------------
+const AUTH_FAILURES = new Set(["SERVER_FORBIDDEN", "SERVER_UNAUTHORIZED"]);
+let directDownloads = null; // { [downloadId]: rec }
+
+async function loadDirectDownloads() {
+  if (directDownloads) return;
+  try {
+    const res = await chrome.storage.session.get(["directDownloads"]);
+    directDownloads = (res && res.directDownloads) || {};
+  } catch (_) {
+    directDownloads = {};
+  }
+}
+
+function persistDirectDownloads() {
+  chrome.storage.session.set({ directDownloads }).catch(() => {});
+}
+
+async function trackDirectDownload(downloadId, rec) {
+  await loadDirectDownloads();
+  directDownloads[downloadId] = rec;
+  persistDirectDownloads();
+  // The download may already have finished/failed before we started tracking it
+  try {
+    const [dl] = await chrome.downloads.search({ id: downloadId });
+    if (dl && (dl.state === "complete" || dl.state === "interrupted")) {
+      await handleDirectDownloadEnd(downloadId, dl.state, dl.error || "");
+    }
+  } catch (_) {}
+}
+
+async function handleDirectDownloadEnd(downloadId, state, error) {
+  await loadDirectDownloads();
+  const rec = directDownloads[downloadId];
+  if (!rec) return; // not ours, or already handled (idempotent)
+  delete directDownloads[downloadId];
+  persistDirectDownloads();
+
+  if (state === "interrupted" && AUTH_FAILURES.has(error)) {
+    chrome.downloads.erase({ id: downloadId }).catch(() => {}); // drop the failed shelf entry
+    await startDirectFallback(rec);
+    return;
+  }
+  await closeHeaderSession(rec.sid);
+}
+
+async function startDirectFallback(rec) {
+  const id = rec.itemId || `direct-${Date.now()}`;
+  try {
+    await ensureOffscreenDocument();
+  } catch (err) {
+    await closeHeaderSession(rec.sid);
+    chrome.runtime.sendMessage(
+      { type: "DOWNLOAD_FINISHED", id, ok: false, error: "Server returned 403 and the fallback could not start." },
+      () => void chrome.runtime.lastError
+    );
+    return;
+  }
+  activeDownloads[id] = {
+    id,
+    tabId: rec.tabId,
+    filename: rec.baseName,
+    status: "Retrying with player headers...",
+    percent: 0,
+    done: 0,
+    total: 0,
+    error: "",
+    sid: rec.sid,
+  };
+  broadcastDownloads();
+  chrome.runtime.sendMessage(
+    {
+      type: "OFFSCREEN_START_DIRECT",
+      id,
+      url: rec.url,
+      filename: rec.baseName,
+      ext: rec.ext,
+      sid: rec.sid,
+    },
+    () => void chrome.runtime.lastError
+  );
+}
+
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!delta || !delta.state) return;
+  const state = delta.state.current;
+  if (state !== "complete" && state !== "interrupted") return;
+  (async () => {
+    let error = delta.error && delta.error.current ? delta.error.current : "";
+    if (state === "interrupted" && !error) {
+      try {
+        const [dl] = await chrome.downloads.search({ id: delta.id });
+        error = (dl && dl.error) || "";
+      } catch (_) {}
+    }
+    await handleDirectDownloadEnd(delta.id, state, error);
+  })();
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
@@ -411,6 +586,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           durationSec: 0,
           segmentCount: 0,
           drmProtected: false,
+          reqHeaders: normalizeReqHeaders(raw.reqHeaders),
+          headerSource: "inferred",
           detectedAt: Date.now(),
         });
       }
@@ -420,24 +597,56 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "DOWNLOAD_DIRECT") {
-    const filename = sanitizeFilename(msg.filename, msg.ext || "mp4");
-    chrome.downloads.download({ url: msg.url, filename, saveAs: false }, (downloadId) => {
-      if (chrome.runtime.lastError || !downloadId) {
-        sendResponse({
-          ok: false,
-          error: (chrome.runtime.lastError && chrome.runtime.lastError.message) || "Download failed",
-        });
-      } else {
+    (async () => {
+      await ensureStateLoaded();
+      const item = findMediaItem(msg.tabId, msg.itemId);
+      const filename = sanitizeFilename(msg.filename, msg.ext || "mp4");
+      const sid = await openHeaderSession(item && item.reqHeaders, [msg.url]);
+      const rec = {
+        sid,
+        url: msg.url,
+        baseName: msg.filename || "video",
+        ext: msg.ext || "mp4",
+        tabId: msg.tabId,
+        itemId: msg.itemId || "",
+      };
+
+      chrome.downloads.download({ url: msg.url, filename, saveAs: false }, async (downloadId) => {
+        const errMsg = chrome.runtime.lastError && chrome.runtime.lastError.message;
+        if (errMsg || !downloadId) {
+          if (/SERVER_(FORBIDDEN|UNAUTHORIZED)/i.test(errMsg || "")) {
+            // Rejected before a download item existed: go straight to the offscreen path
+            await startDirectFallback(rec);
+            sendResponse({ ok: true, fallback: true, filename });
+            return;
+          }
+          await closeHeaderSession(sid);
+          sendResponse({ ok: false, error: errMsg || "Download failed" });
+          return;
+        }
+        await trackDirectDownload(downloadId, rec);
         sendResponse({ ok: true, downloadId, filename });
-      }
-    });
+      });
+    })();
+    return true;
+  }
+
+  if (msg.type === "HEADER_SESSION_ADD_HOSTS") {
+    addHeaderSessionHosts(msg.sid, Array.isArray(msg.urls) ? msg.urls : []).then(
+      () => sendResponse({ ok: true }),
+      () => sendResponse({ ok: false })
+    );
     return true;
   }
 
   if (msg.type === "DOWNLOAD_HLS") {
     (async () => {
+      let sid = null;
       try {
+        await ensureStateLoaded();
         await ensureOffscreenDocument();
+        const item = findMediaItem(msg.tabId, msg.itemId);
+        sid = await openHeaderSession(item && item.reqHeaders, [msg.url]);
         const downloadId = msg.itemId || `hls-${Date.now()}`;
         activeDownloads[downloadId] = {
           id: downloadId,
@@ -448,6 +657,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           done: 0,
           total: 0,
           error: "",
+          sid,
         };
         broadcastDownloads();
 
@@ -457,6 +667,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             id: downloadId,
             url: msg.url,
             filename: msg.filename || "video",
+            sid,
           },
           () => {
             void chrome.runtime.lastError;
@@ -464,6 +675,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         );
         sendResponse({ ok: true, id: downloadId });
       } catch (err) {
+        if (sid) closeHeaderSession(sid);
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
     })();
@@ -471,7 +683,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "CANCEL_DOWNLOAD") {
-    chrome.runtime.sendMessage({ type: "OFFSCREEN_CANCEL_HLS", id: msg.id }, () => {
+    chrome.runtime.sendMessage({ type: "OFFSCREEN_CANCEL", id: msg.id }, () => {
       void chrome.runtime.lastError;
     });
     if (activeDownloads[msg.id]) {
@@ -498,6 +710,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "OFFSCREEN_COMPLETE") {
     const info = activeDownloads[msg.id];
+    closeHeaderSession(msg.sid || (info && info.sid));
     const finalName = sanitizeFilename(msg.filename || (info && info.filename) || "video", msg.ext || "ts");
     chrome.downloads.download({ url: msg.blobUrl, filename: finalName, saveAs: false }, () => {
       // Give browser time to start reading the blob URL before revoking
@@ -519,6 +732,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "OFFSCREEN_FAILED") {
+    const info = activeDownloads[msg.id];
+    closeHeaderSession(msg.sid || (info && info.sid));
     delete activeDownloads[msg.id];
     broadcastDownloads();
     chrome.runtime.sendMessage(

@@ -59,22 +59,38 @@ function isRestrictedUrl(url = "") {
   );
 }
 
-// Injected across all frames to catch direct <video> tags and DRM (EME mediaKeys)
+// Injected across all frames to catch direct <video> tags and DRM (EME mediaKeys).
+// Also records which Referer/Origin this frame's player would send, for embed-only CDNs.
 function scanDomVideosInFrame() {
   const found = [];
   let hasDrm = false;
   const videos = Array.from(document.querySelectorAll("video"));
+  const pageUrl = location.href.split("#")[0];
+  const pageOrigin = /^https?:/.test(location.protocol) ? location.origin : "";
+
+  // Default referrer policy (strict-origin-when-cross-origin): full URL same-origin, origin otherwise
+  function headersFor(src, el) {
+    if (!pageOrigin) return { referer: "", origin: "" };
+    let sameOrigin = false;
+    try {
+      sameOrigin = new URL(src).origin === pageOrigin;
+    } catch (_) {}
+    return {
+      referer: sameOrigin ? pageUrl : `${pageOrigin}/`,
+      origin: el && el.crossOrigin && !sameOrigin ? pageOrigin : "",
+    };
+  }
 
   for (const v of videos) {
     if (v.mediaKeys) hasDrm = true;
     const src = v.currentSrc || v.src || "";
     if (/^https?:\/\//i.test(src)) {
-      found.push({ url: src, mime: "video/mp4" });
+      found.push({ url: src, mime: "video/mp4", reqHeaders: headersFor(src, v) });
     }
     const sources = Array.from(v.querySelectorAll("source"));
     for (const s of sources) {
       if (s.src && /^https?:\/\//i.test(s.src)) {
-        found.push({ url: s.src, mime: s.type || "video/mp4" });
+        found.push({ url: s.src, mime: s.type || "video/mp4", reqHeaders: headersFor(s.src, v) });
       }
     }
   }
@@ -82,11 +98,21 @@ function scanDomVideosInFrame() {
   return { found, hasDrm };
 }
 
+function shellQuote(value) {
+  return `"${String(value).replace(/["\r\n]/g, "")}"`;
+}
+
 function buildCopyText(item, chosenUrl) {
   const url = chosenUrl || item.url;
   if (item.kind === "HLS" || item.kind === "DASH") {
     const out = `${sanitizeBaseName(filenameInput.value || item.nameHint)}.mp4`;
-    return `ffmpeg -i "${url}" -c copy "${out}"`;
+    // Replay the embed player's identity so ffmpeg does not get the same 403
+    const h = item.reqHeaders || {};
+    const args = ["ffmpeg", "-user_agent", shellQuote(navigator.userAgent)];
+    if (h.referer) args.push("-referer", shellQuote(h.referer));
+    if (h.origin) args.push("-headers", shellQuote(`Origin: ${h.origin}`));
+    args.push("-i", shellQuote(url), "-c", "copy", shellQuote(out));
+    return args.join(" ");
   }
   return url;
 }
@@ -262,6 +288,8 @@ function renderList() {
             chrome.runtime.sendMessage(
               {
                 type: "DOWNLOAD_DIRECT",
+                itemId: item.id,
+                tabId: activeTabId,
                 url: selectedUrl,
                 filename: finalBase,
                 ext: item.ext || "mp4",
@@ -271,8 +299,10 @@ function renderList() {
                 dlBtn.textContent = "Download";
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                   setFeedback((resp && resp.error) || "Download failed.", "error");
+                } else if (resp.fallback) {
+                  setFeedback("Server refused the direct download; retrying with player headers...", "warn");
                 } else {
-                  setFeedback(`Saved "${resp.filename}".`, "success");
+                  setFeedback(`Started "${resp.filename}".`, "success");
                 }
               }
             );
