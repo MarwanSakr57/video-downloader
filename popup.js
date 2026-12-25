@@ -12,6 +12,7 @@ let activeTabId = null;
 let currentItems = [];
 let activeDownloads = {};
 let drmDetectedOnPage = false;
+let userEditedFilename = false;
 
 function setStatus(state, text) {
   statusBox.dataset.state = state;
@@ -25,9 +26,10 @@ function setFeedback(msg, type = "") {
 
 function sanitizeBaseName(raw) {
   const cleaned = (raw || "")
+    .replace(/\s*-\s*Google Drive$/i, "")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
     .replace(/\s+/g, " ")
-    .trim()
+    .replace(/^[\s.]+|[\s.]+$/g, "")
     .slice(0, 100);
   return cleaned || "video";
 }
@@ -59,14 +61,44 @@ function isRestrictedUrl(url = "") {
   );
 }
 
-// Injected across all frames to catch direct <video> tags and DRM (EME mediaKeys).
+// Injected across all frames to catch direct <video> tags, Google Drive file embeds, and DRM.
 // Also records which Referer/Origin this frame's player would send, for embed-only CDNs.
 function scanDomVideosInFrame() {
   const found = [];
+  const driveFiles = [];
+  const seenDriveIds = new Set();
   let hasDrm = false;
   const videos = Array.from(document.querySelectorAll("video"));
   const pageUrl = location.href.split("#")[0];
   const pageOrigin = /^https?:/.test(location.protocol) ? location.origin : "";
+
+  function extractDriveId(u) {
+    if (!u || typeof u !== "string") return "";
+    const m =
+      u.match(/(?:drive|docs)\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/i) ||
+      u.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i);
+    return m ? m[1] : "";
+  }
+
+  function addDriveId(id, titleHint) {
+    if (!id || seenDriveIds.has(id)) return;
+    seenDriveIds.add(id);
+    driveFiles.push({
+      fileId: id,
+      titleHint: (titleHint || "").replace(/\s*-\s*Google Drive$/i, "").trim(),
+      reqHeaders: pageOrigin ? { referer: pageUrl, origin: pageOrigin } : { referer: "", origin: "" },
+    });
+  }
+
+  // Detect Google Drive when open directly or inside an embedded iframe
+  const selfDriveId = extractDriveId(pageUrl);
+  if (selfDriveId) {
+    addDriveId(selfDriveId, document.title || "");
+  }
+  for (const frame of document.querySelectorAll("iframe[src]")) {
+    const fid = extractDriveId(frame.getAttribute("src") || frame.src || "");
+    if (fid) addDriveId(fid, frame.title || "");
+  }
 
   // Default referrer policy (strict-origin-when-cross-origin): full URL same-origin, origin otherwise
   function headersFor(src, el) {
@@ -95,24 +127,38 @@ function scanDomVideosInFrame() {
     }
   }
 
-  return { found, hasDrm };
+  return { found, driveFiles, hasDrm };
 }
 
 function shellQuote(value) {
   return `"${String(value).replace(/["\r\n]/g, "")}"`;
 }
 
-function buildCopyText(item, chosenUrl) {
+function buildCopyText(item, chosenUrl, selectedVariant) {
   const url = chosenUrl || item.url;
   if (item.kind === "HLS" || item.kind === "DASH") {
     const out = `${sanitizeBaseName(filenameInput.value || item.nameHint)}.mp4`;
     // Replay the embed player's identity so ffmpeg does not get the same 403
     const h = item.reqHeaders || {};
-    const args = ["ffmpeg", "-user_agent", shellQuote(navigator.userAgent)];
-    if (h.referer) args.push("-referer", shellQuote(h.referer));
-    if (h.origin) args.push("-headers", shellQuote(`Origin: ${h.origin}`));
-    args.push("-i", shellQuote(url), "-c", "copy", shellQuote(out));
-    return args.join(" ");
+    const headerArgs = ["-user_agent", shellQuote(navigator.userAgent)];
+    if (h.referer) headerArgs.push("-referer", shellQuote(h.referer));
+    if (h.origin) headerArgs.push("-headers", shellQuote(`Origin: ${h.origin}`));
+
+    if (selectedVariant && selectedVariant.audioUrl) {
+      return [
+        "ffmpeg",
+        ...headerArgs,
+        "-i",
+        shellQuote(url),
+        ...headerArgs,
+        "-i",
+        shellQuote(selectedVariant.audioUrl),
+        "-c",
+        "copy",
+        shellQuote(out),
+      ].join(" ");
+    }
+    return ["ffmpeg", ...headerArgs, "-i", shellQuote(url), "-c", "copy", shellQuote(out)].join(" ");
   }
   return url;
 }
@@ -162,6 +208,7 @@ function renderList() {
     badges.appendChild(kindBadge);
 
     const metaParts = [];
+    if (item.qualityLabel) metaParts.push(item.qualityLabel);
     if (item.sizeBytes > 0) metaParts.push(formatBytes(item.sizeBytes));
     if (item.durationSec > 0) metaParts.push(formatDuration(item.durationSec));
     if (item.isMaster && item.variants.length > 0) {
@@ -224,7 +271,7 @@ function renderList() {
       controls.className = "media-controls";
 
       let selectedUrl = item.url;
-      let selectedQualityLabel = "";
+      let selectedVariant = null;
 
       if (item.kind === "HLS" && item.variants && item.variants.length > 0) {
         const select = document.createElement("select");
@@ -235,12 +282,11 @@ function renderList() {
           opt.textContent = v.label;
           select.appendChild(opt);
         }
-        selectedUrl = item.variants[0].url;
-        selectedQualityLabel = item.variants[0].label;
+        selectedVariant = item.variants[0];
+        selectedUrl = selectedVariant.url;
         select.addEventListener("change", () => {
           selectedUrl = select.value;
-          const chosen = item.variants.find((v) => v.url === selectedUrl);
-          selectedQualityLabel = chosen ? chosen.label : "";
+          selectedVariant = item.variants.find((v) => v.url === selectedUrl) || null;
         });
         controls.appendChild(select);
       }
@@ -255,14 +301,14 @@ function renderList() {
       } else if (item.kind === "DASH") {
         dlBtn.textContent = "Copy ffmpeg";
         dlBtn.addEventListener("click", async () => {
-          await copyToClipboard(buildCopyText(item, selectedUrl), dlBtn, "Copied!");
+          await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), dlBtn, "Copied!");
         });
       } else {
         dlBtn.textContent = "Download";
         dlBtn.addEventListener("click", () => {
           setFeedback("");
-          const base = sanitizeBaseName(filenameInput.value || item.nameHint || `video-${idx + 1}`);
-          const finalBase = selectedQualityLabel ? `${base} (${selectedQualityLabel})` : base;
+          // Always honor the exact Save name shown in the input box
+          const finalBase = sanitizeBaseName(filenameInput.value || item.nameHint || `video-${idx + 1}`);
 
           if (item.kind === "HLS") {
             chrome.runtime.sendMessage(
@@ -316,7 +362,7 @@ function renderList() {
       copyBtn.textContent = item.kind === "HLS" || item.kind === "DASH" ? "ffmpeg" : "Copy URL";
       copyBtn.title = item.kind === "HLS" || item.kind === "DASH" ? "Copy ffmpeg command" : "Copy direct video URL";
       copyBtn.addEventListener("click", async () => {
-        await copyToClipboard(buildCopyText(item, selectedUrl), copyBtn, "Copied");
+        await copyToClipboard(buildCopyText(item, selectedUrl, selectedVariant), copyBtn, "Copied");
       });
 
       controls.appendChild(dlBtn);
@@ -377,7 +423,7 @@ async function loadTabMedia(prefillName = false) {
     currentItems = Array.isArray(bgData.items) ? bgData.items : [];
     activeDownloads = bgData.downloads || {};
 
-    // 2. Also scan DOM across all frames for direct <video> URLs & DRM detection
+    // 2. Also scan DOM across all frames for direct <video> URLs, Google Drive embeds, & DRM
     try {
       const domRes = await chrome.scripting.executeScript({
         target: { tabId: activeTabId, allFrames: true },
@@ -385,12 +431,22 @@ async function loadTabMedia(prefillName = false) {
       });
 
       const directUrls = [];
+      const driveFiles = [];
+      const seenDrive = new Set();
       for (const entry of domRes || []) {
         const r = entry && entry.result;
         if (!r) continue;
         if (r.hasDrm) drmDetectedOnPage = true;
         if (Array.isArray(r.found)) {
           directUrls.push(...r.found);
+        }
+        if (Array.isArray(r.driveFiles)) {
+          for (const df of r.driveFiles) {
+            if (df && df.fileId && !seenDrive.has(df.fileId)) {
+              seenDrive.add(df.fileId);
+              driveFiles.push(df);
+            }
+          }
         }
       }
 
@@ -408,8 +464,29 @@ async function loadTabMedia(prefillName = false) {
           currentItems = merged.items;
         }
       }
+
+      if (driveFiles.length > 0) {
+        const mergedDrive = await new Promise((resolve) => {
+          chrome.runtime.sendMessage(
+            { type: "ADD_DRIVE_FILES", tabId: activeTabId, files: driveFiles },
+            (resp) => {
+              void chrome.runtime.lastError;
+              resolve(resp);
+            }
+          );
+        });
+        if (mergedDrive && Array.isArray(mergedDrive.items)) {
+          currentItems = mergedDrive.items;
+        }
+      }
     } catch (_) {
       // Some sandboxed iframes block script injection; network sniffer still works
+    }
+
+    // If a Drive original file gave us a real filename and the user hasn't typed one, use it
+    if (!userEditedFilename && (!filenameInput.value || /^(video|google drive)$/i.test(filenameInput.value.trim()))) {
+      const named = currentItems.find((i) => i.isDriveOriginal && i.nameHint && i.nameHint !== "Google Drive Video");
+      if (named) filenameInput.value = sanitizeBaseName(named.nameHint);
     }
 
     renderList();
@@ -436,6 +513,10 @@ chrome.runtime.onMessage.addListener((msg) => {
       setFeedback(msg.error || "Download failed.", "error");
     }
   }
+});
+
+filenameInput.addEventListener("input", () => {
+  userEditedFilename = true;
 });
 
 refreshBtn.addEventListener("click", () => loadTabMedia(false));

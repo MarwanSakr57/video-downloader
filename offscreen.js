@@ -118,15 +118,29 @@ function pickBestVariantFromMaster(text, baseUrl) {
     }
     if (!nextUrl) continue;
     const resMatch = attrs.match(/RESOLUTION=(\d+)x(\d+)/i);
-    const bwMatch = attrs.match(/BANDWIDTH=(\d+)/i);
+    const bwMatch = attrs.match(/(?:^|[,:])BANDWIDTH=(\d+)/i);
+    const avgBwMatch = attrs.match(/AVERAGE-BANDWIDTH=(\d+)/i);
+    const fpsMatch = attrs.match(/FRAME-RATE=([\d.]+)/i);
+    const width = resMatch ? Number(resMatch[1]) : 0;
+    const height = resMatch ? Number(resMatch[2]) : 0;
     variants.push({
       url: resolveUrl(nextUrl, baseUrl),
-      height: resMatch ? Number(resMatch[2]) : 0,
+      height,
+      pixels: width * height,
       bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
+      avgBandwidth: avgBwMatch ? Number(avgBwMatch[1]) : 0,
+      frameRate: fpsMatch ? Math.round(parseFloat(fpsMatch[1])) : 0,
     });
   }
 
-  variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+  variants.sort(
+    (a, b) =>
+      (b.height - a.height) ||
+      (b.pixels - a.pixels) ||
+      (b.bandwidth - a.bandwidth) ||
+      (b.avgBandwidth - a.avgBandwidth) ||
+      (b.frameRate - a.frameRate)
+  );
   return variants.length > 0 ? variants[0].url : "";
 }
 

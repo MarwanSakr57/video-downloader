@@ -64,15 +64,94 @@ function guessNameFromUrl(url) {
   try {
     const u = new URL(url);
     const seg = u.pathname.split("/").filter(Boolean).pop() || "";
-    const decoded = decodeURIComponent(seg).replace(/\.(mp4|webm|mov|m4v|m3u8|mpd)$/i, "");
-    if (decoded && decoded.length > 2 && !/^(index|master|playlist|manifest|chunklist|video|media)$/i.test(decoded)) {
+    const decoded = decodeURIComponent(seg).replace(/\.(mp4|webm|mov|m4v|mkv|m3u8|mpd)$/i, "");
+    if (decoded && decoded.length > 2 && !/^(index|master|playlist|manifest|chunklist|video|media|videoplayback|download)$/i.test(decoded)) {
       return decoded.replace(/[<>:"/\\|?*\x00-\x1F]/g, "").trim();
     }
   } catch (_) {}
   return "";
 }
 
+// Known Google/Drive videoplayback itags -> quality metadata
+const GOOGLE_AUDIO_ITAGS = new Set(["139", "140", "141", "249", "250", "251", "327", "328", "380"]);
+const GOOGLE_VIDEO_ITAGS = {
+  // Muxed (video + audio)
+  "37": { height: 1080, label: "1080p", muxed: true },
+  "22": { height: 720, label: "720p", muxed: true },
+  "59": { height: 480, label: "480p", muxed: true },
+  "18": { height: 360, label: "360p", muxed: true },
+  // Video-only DASH
+  "313": { height: 2160, label: "2160p", muxed: false },
+  "266": { height: 2160, label: "2160p", muxed: false },
+  "401": { height: 2160, label: "2160p", muxed: false },
+  "271": { height: 1440, label: "1440p", muxed: false },
+  "264": { height: 1440, label: "1440p", muxed: false },
+  "400": { height: 1440, label: "1440p", muxed: false },
+  "299": { height: 1080, label: "1080p60", muxed: false },
+  "303": { height: 1080, label: "1080p60", muxed: false },
+  "137": { height: 1080, label: "1080p", muxed: false },
+  "248": { height: 1080, label: "1080p", muxed: false },
+  "399": { height: 1080, label: "1080p", muxed: false },
+  "298": { height: 720, label: "720p60", muxed: false },
+  "302": { height: 720, label: "720p60", muxed: false },
+  "136": { height: 720, label: "720p", muxed: false },
+  "247": { height: 720, label: "720p", muxed: false },
+  "398": { height: 720, label: "720p", muxed: false },
+  "135": { height: 480, label: "480p", muxed: false },
+  "244": { height: 480, label: "480p", muxed: false },
+  "397": { height: 480, label: "480p", muxed: false },
+  "134": { height: 360, label: "360p", muxed: false },
+  "243": { height: 360, label: "360p", muxed: false },
+  "396": { height: 360, label: "360p", muxed: false },
+  "133": { height: 240, label: "240p", muxed: false },
+  "242": { height: 240, label: "240p", muxed: false },
+  "160": { height: 144, label: "144p", muxed: false },
+};
+
+function parseGoogleVideoPlayback(url, contentType) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)(googlevideo\.com|googleusercontent\.com|google\.com)$/i.test(u.hostname)) return null;
+    if (!/\/videoplayback$/i.test(u.pathname)) return null;
+
+    const mime = (u.searchParams.get("mime") || contentType || "").toLowerCase();
+    const itag = u.searchParams.get("itag") || "";
+    if (mime.startsWith("audio/") || GOOGLE_AUDIO_ITAGS.has(itag)) return null;
+
+    // Strip MSE byte-range/chunking params so downloading fetches the full stream
+    const fullUrl = new URL(u.href);
+    for (const p of ["range", "rn", "rbuf", "ump", "srfvp", "alr"]) {
+      fullUrl.searchParams.delete(p);
+    }
+
+    const isWebm = mime.includes("webm");
+    const info = GOOGLE_VIDEO_ITAGS[itag] || null;
+    const docId = u.searchParams.get("docid") || u.searchParams.get("id") || u.pathname;
+    const qualityLabel = info
+      ? info.muxed
+        ? info.label
+        : `${info.label} (video only)`
+      : "";
+
+    return {
+      kind: isWebm ? "WEBM" : "MP4",
+      ext: isWebm ? "webm" : "mp4",
+      normalizedUrl: fullUrl.href,
+      dedupeKey: `gvp:${docId}:${itag || (isWebm ? "webm" : "mp4")}`,
+      qualityLabel,
+      height: info ? info.height : 0,
+      muxed: info ? info.muxed : true,
+      skipMinSize: true,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 function classifyRequest(url, contentType) {
+  const gvp = parseGoogleVideoPlayback(url, contentType);
+  if (gvp) return gvp;
+
   const ct = (contentType || "").toLowerCase().split(";")[0].trim();
   const pathLower = cleanUrlBase(url).toLowerCase();
 
@@ -114,10 +193,19 @@ function classifyRequest(url, contentType) {
   return null;
 }
 
+function formatBitrate(bps) {
+  if (!bps || bps <= 0) return "";
+  if (bps >= 1000000) return `${(bps / 1000000).toFixed(1)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
 function parseM3u8Text(text, baseUrl) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const isMaster = lines.some((l) => l.startsWith("#EXT-X-STREAM-INF"));
   let drmProtected = false;
+
+  // Map AUDIO group-id -> external audio playlist URI (when audio is demuxed)
+  const audioGroupUris = new Map();
 
   for (const line of lines) {
     if (
@@ -128,6 +216,20 @@ function parseM3u8Text(text, baseUrl) {
     }
     if (line.startsWith("#EXT-X-SESSION-KEY") && /widevine|playready|skd:\/\//i.test(line)) {
       drmProtected = true;
+    }
+    if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(line)) {
+      const grp = line.match(/GROUP-ID="([^"]+)"/i);
+      const uri = line.match(/URI="([^"]+)"/i);
+      if (grp && uri) {
+        const isDefault = /DEFAULT=YES/i.test(line);
+        if (!audioGroupUris.has(grp[1]) || isDefault) {
+          let resolvedAudio = uri[1];
+          try {
+            resolvedAudio = new URL(uri[1], baseUrl).href;
+          } catch (_) {}
+          audioGroupUris.set(grp[1], resolvedAudio);
+        }
+      }
     }
   }
 
@@ -151,20 +253,39 @@ function parseM3u8Text(text, baseUrl) {
       } catch (_) {}
 
       const resMatch = attrs.match(/RESOLUTION=(\d+)x(\d+)/i);
-      const bwMatch = attrs.match(/BANDWIDTH=(\d+)/i);
-      const height = resMatch ? Number(resMatch[2]) : 0;
-      const width = resMatch ? Number(resMatch[1]) : 0;
-      const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
-      const label = height
-        ? `${height}p`
-        : bandwidth
-        ? `${Math.round(bandwidth / 1000)} kbps`
-        : `Stream ${variants.length + 1}`;
+      const bwMatch = attrs.match(/(?:^|[,:])BANDWIDTH=(\d+)/i);
+      const avgBwMatch = attrs.match(/AVERAGE-BANDWIDTH=(\d+)/i);
+      const fpsMatch = attrs.match(/FRAME-RATE=([\d.]+)/i);
+      const audioMatch = attrs.match(/AUDIO="([^"]+)"/i);
 
-      variants.push({ label, width, height, bandwidth, url: resolved });
+      const width = resMatch ? Number(resMatch[1]) : 0;
+      const height = resMatch ? Number(resMatch[2]) : 0;
+      const pixels = width * height;
+      const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
+      const avgBandwidth = avgBwMatch ? Number(avgBwMatch[1]) : 0;
+      const frameRate = fpsMatch ? Math.round(parseFloat(fpsMatch[1])) : 0;
+      const audioUrl = audioMatch && audioGroupUris.has(audioMatch[1]) ? audioGroupUris.get(audioMatch[1]) : "";
+      const effectiveBw = bandwidth || avgBandwidth;
+
+      const resPart = height ? `${height}p${frameRate >= 48 ? frameRate : ""}` : "";
+      const bwPart = formatBitrate(effectiveBw);
+      let label = [resPart, bwPart].filter(Boolean).join(" · ") || `Stream ${variants.length + 1}`;
+      if (audioUrl) label += " (video)";
+
+      variants.push({
+        label,
+        width,
+        height,
+        pixels,
+        bandwidth,
+        avgBandwidth,
+        frameRate,
+        audioUrl,
+        url: resolved,
+      });
     }
 
-    // Deduplicate by URL and sort highest quality first
+    // Deduplicate by URL and sort highest resolution, then highest bitrate, then frame rate
     const unique = [];
     const seen = new Set();
     for (const v of variants) {
@@ -172,7 +293,14 @@ function parseM3u8Text(text, baseUrl) {
       seen.add(v.url);
       unique.push(v);
     }
-    unique.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+    unique.sort(
+      (a, b) =>
+        (b.height - a.height) ||
+        (b.pixels - a.pixels) ||
+        (b.bandwidth - a.bandwidth) ||
+        (b.avgBandwidth - a.avgBandwidth) ||
+        (b.frameRate - a.frameRate)
+    );
 
     return { isMaster: true, variants: unique, durationSec: 0, segmentCount: 0, drmProtected };
   }
@@ -221,7 +349,11 @@ async function enrichHlsItem(tabId, itemId, url, reqHeaders) {
     // If this is a master playlist, remove any duplicate child variant URLs already captured separately
     if (info.isMaster && info.variants.length > 0) {
       const childUrls = new Set(info.variants.map((v) => v.url));
-      tabMedia[tabId] = list.filter((m) => m.id === itemId || !childUrls.has(m.url));
+      const childBases = new Set(info.variants.map((v) => cleanUrlBase(v.url)));
+      tabMedia[tabId] = list.filter(
+        (m) => m.id === itemId || (!childUrls.has(m.url) && !childBases.has(cleanUrlBase(m.url)))
+      );
+      sortTabMedia(tabId);
       updateBadge(tabId);
     }
 
@@ -232,6 +364,23 @@ async function enrichHlsItem(tabId, itemId, url, reqHeaders) {
   } finally {
     if (sid) closeHeaderSession(sid);
   }
+}
+
+function rankMediaItem(m) {
+  if (m.isDriveOriginal) return 100000;
+  if (m.kind === "HLS" && m.isMaster && m.variants && m.variants.length > 0) {
+    const top = m.variants[0];
+    return 50000 + (top.height || 0) * 10 + Math.min(999, Math.round((top.bandwidth || 0) / 100000));
+  }
+  if (m.kind === "HLS") return 30000 + (m.segmentCount || 0);
+  const muxBonus = m.muxed === false ? 0 : 10000;
+  return muxBonus + (m.height || 0) * 10 + Math.min(999, Math.round((m.sizeBytes || 0) / (1024 * 1024)));
+}
+
+function sortTabMedia(tabId) {
+  const list = tabMedia[tabId];
+  if (!Array.isArray(list) || list.length < 2) return;
+  list.sort((a, b) => rankMediaItem(b) - rankMediaItem(a) || (b.detectedAt || 0) - (a.detectedAt || 0));
 }
 
 function broadcastMediaUpdate(tabId) {
@@ -251,12 +400,21 @@ async function addMediaItem(tabId, item) {
   if (!tabMedia[tabId]) tabMedia[tabId] = [];
   const list = tabMedia[tabId];
 
-  // Skip if this URL is already a child variant of an existing HLS master playlist
+  // Skip if this URL or dedupeKey already exists, or is a child variant of an existing HLS master
+  const itemBase = cleanUrlBase(item.url);
   for (const existing of list) {
-    if (existing.url === item.url) {
+    const same =
+      existing.url === item.url ||
+      (item.dedupeKey && existing.dedupeKey && existing.dedupeKey === item.dedupeKey);
+    if (same) {
       let changed = false;
       if (item.sizeBytes > existing.sizeBytes) {
         existing.sizeBytes = item.sizeBytes;
+        changed = true;
+      }
+      // Refresh signed URLs (e.g. Google videoplayback) when a fresher one is observed
+      if (item.dedupeKey && item.url !== existing.url) {
+        existing.url = item.url;
         changed = true;
       }
       // Headers observed on the wire beat headers inferred from the DOM
@@ -265,15 +423,22 @@ async function addMediaItem(tabId, item) {
         existing.headerSource = "captured";
         changed = true;
       }
-      if (changed) persistTabMedia();
+      if (changed) {
+        sortTabMedia(tabId);
+        persistTabMedia();
+      }
       return;
     }
-    if (existing.variants && existing.variants.some((v) => v.url === item.url)) {
+    if (
+      existing.variants &&
+      existing.variants.some((v) => v.url === item.url || cleanUrlBase(v.url) === itemBase)
+    ) {
       return;
     }
   }
 
   list.unshift(item);
+  sortTabMedia(tabId);
   if (list.length > MAX_ITEMS_PER_TAB) {
     list.length = MAX_ITEMS_PER_TAB;
   }
@@ -347,8 +512,14 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (!classified) return;
 
     const sizeBytes = parseTotalSize(details.responseHeaders);
-    // Filter out tiny direct video probes/segments
-    if (classified.kind !== "HLS" && classified.kind !== "DASH" && sizeBytes > 0 && sizeBytes < MIN_DIRECT_VIDEO_BYTES) {
+    // Filter out tiny direct video probes/segments (skip for MSE chunked streams like Google Drive)
+    if (
+      !classified.skipMinSize &&
+      classified.kind !== "HLS" &&
+      classified.kind !== "DASH" &&
+      sizeBytes > 0 &&
+      sizeBytes < MIN_DIRECT_VIDEO_BYTES
+    ) {
       return;
     }
 
@@ -356,14 +527,19 @@ chrome.webRequest.onHeadersReceived.addListener(
     const reqHeaders = normalizeReqHeaders(
       captured || inferHeadersFromInitiator(details.initiator, details.url, details.type)
     );
+    const finalUrl = classified.normalizedUrl || details.url;
 
     const item = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      url: details.url,
+      url: finalUrl,
+      dedupeKey: classified.dedupeKey || "",
       kind: classified.kind,
       ext: classified.ext,
-      sizeBytes,
-      nameHint: guessNameFromUrl(details.url),
+      sizeBytes: classified.skipMinSize ? 0 : sizeBytes,
+      nameHint: guessNameFromUrl(finalUrl),
+      qualityLabel: classified.qualityLabel || "",
+      height: classified.height || 0,
+      muxed: classified.muxed !== false,
       isMaster: false,
       variants: [],
       durationSec: 0,
@@ -384,6 +560,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.url) {
     await ensureStateLoaded();
+    probedDriveFiles.delete(tabId);
     if (tabMedia[tabId]) {
       delete tabMedia[tabId];
       persistTabMedia();
@@ -394,11 +571,96 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ensureStateLoaded();
+  probedDriveFiles.delete(tabId);
   if (tabMedia[tabId]) {
     delete tabMedia[tabId];
     persistTabMedia();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Google Drive original-file probe: when a Drive file page or embedded Drive
+// iframe is detected, probe the direct download endpoint with a 1-byte Range
+// request using the user's session cookies. If Drive allows download, this
+// yields the untouched original resolution & bitrate; if view-only, we fall
+// back silently to the sniffed videoplayback streams.
+// ---------------------------------------------------------------------------
+const probedDriveFiles = new Map(); // tabId -> Set<fileId>
+
+function parseDispositionFilename(header) {
+  if (!header) return "";
+  const star = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  if (star && star[1]) {
+    try {
+      return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ""));
+    } catch (_) {}
+  }
+  const plain = header.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+  return plain && plain[1] ? plain[1].trim() : "";
+}
+
+async function probeGoogleDriveFile(tabId, fileId, titleHint, reqHeaders) {
+  if (!fileId) return;
+  let seen = probedDriveFiles.get(tabId);
+  if (!seen) {
+    seen = new Set();
+    probedDriveFiles.set(tabId, seen);
+  }
+  if (seen.has(fileId)) return;
+  seen.add(fileId);
+
+  const downloadUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+  try {
+    const res = await fetch(downloadUrl, {
+      method: "GET",
+      headers: { Range: "bytes=0-0" },
+      credentials: "include",
+    });
+    if (!res.ok) return;
+    const ct = (res.headers.get("content-type") || "").toLowerCase().split(";")[0].trim();
+    // View-only files or virus-scan/login walls return text/html
+    if (!ct || ct.startsWith("text/html") || ct.startsWith("application/json")) return;
+
+    const dispName = parseDispositionFilename(res.headers.get("content-disposition") || "");
+    const rawName = dispName || titleHint || "";
+    const extMatch = rawName.match(/\.(mp4|webm|mov|m4v|mkv)$/i);
+    let ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
+    if (!extMatch) {
+      if (ct === "video/webm") ext = "webm";
+      else if (ct === "video/quicktime") ext = "mov";
+      else if (ct === "video/x-matroska") ext = "mkv";
+    }
+
+    const contentRange = res.headers.get("content-range") || "";
+    const crMatch = contentRange.match(/\/(\d+)$/);
+    const sizeBytes = crMatch ? Number(crMatch[1]) || 0 : Number(res.headers.get("content-length")) || 0;
+    const cleanHint = rawName.replace(/\.(mp4|webm|mov|m4v|mkv)$/i, "").trim();
+
+    await addMediaItem(tabId, {
+      id: `gdrive-${fileId}`,
+      url: downloadUrl,
+      dedupeKey: `gdrive:${fileId}`,
+      kind: ext === "webm" ? "WEBM" : ext === "mov" ? "MOV" : "MP4",
+      ext,
+      sizeBytes,
+      nameHint: cleanHint || "Google Drive Video",
+      qualityLabel: "Original",
+      height: 9999,
+      muxed: true,
+      isDriveOriginal: true,
+      isMaster: false,
+      variants: [],
+      durationSec: 0,
+      segmentCount: 0,
+      drmProtected: false,
+      reqHeaders: normalizeReqHeaders(reqHeaders),
+      headerSource: "inferred",
+      detectedAt: Date.now(),
+    });
+  } catch (_) {
+    // View-only or blocked; sniffed videoplayback streams still handle playback
+  }
+}
 
 // Offscreen document helper for parallel HLS fetching & Blob URL creation
 let creatingOffscreen = null;
@@ -430,14 +692,55 @@ async function ensureOffscreenDocument() {
   }
 }
 
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 function sanitizeFilename(raw, ext) {
-  const base = (raw || "video")
-    .replace(/\.(mp4|webm|mov|m4v|ts|m3u8|mpd)$/i, "")
+  let base = (raw || "video")
+    .replace(/\.(mp4|webm|mov|m4v|mkv|ts|m3u8|mpd)$/i, "")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
     .replace(/\s+/g, " ")
-    .trim()
+    .replace(/^[\s.]+|[\s.]+$/g, "")
     .slice(0, 120);
-  return `${base || "video"}.${ext || "mp4"}`;
+  if (!base || WINDOWS_RESERVED_NAMES.test(base)) {
+    base = base ? `${base}_video` : "video";
+  }
+  const safeExt = (ext || "mp4").replace(/[^a-z0-9]/gi, "").toLowerCase() || "mp4";
+  return `${base}.${safeExt}`;
+}
+
+// ---------------------------------------------------------------------------
+// Enforce the user's chosen filename via onDeterminingFilename.
+// Chromium/Edge can otherwise ignore the `filename` passed to downloads.download()
+// for blob: URLs (saving a UUID) or override it with a server Content-Disposition.
+// ---------------------------------------------------------------------------
+const desiredFilenamesById = new Map(); // downloadId -> filename
+const desiredFilenamesByUrl = new Map(); // url -> filename
+
+chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+  if (downloadItem.byExtensionId !== chrome.runtime.id) return;
+  const desired =
+    desiredFilenamesById.get(downloadItem.id) ||
+    desiredFilenamesByUrl.get(downloadItem.url) ||
+    desiredFilenamesByUrl.get(downloadItem.finalUrl);
+  if (desired) {
+    suggest({ filename: desired, conflictAction: "uniquify" });
+  }
+});
+
+function startTrackedBrowserDownload(url, filename, callback) {
+  desiredFilenamesByUrl.set(url, filename);
+  chrome.downloads.download(
+    { url, filename, conflictAction: "uniquify", saveAs: false },
+    (downloadId) => {
+      const errMsg = chrome.runtime.lastError && chrome.runtime.lastError.message;
+      if (downloadId && !errMsg) {
+        desiredFilenamesById.set(downloadId, filename);
+      } else {
+        desiredFilenamesByUrl.delete(url);
+      }
+      if (callback) callback(downloadId, errMsg);
+    }
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -533,13 +836,16 @@ chrome.downloads.onChanged.addListener((delta) => {
   const state = delta.state.current;
   if (state !== "complete" && state !== "interrupted") return;
   (async () => {
+    desiredFilenamesById.delete(delta.id);
     let error = delta.error && delta.error.current ? delta.error.current : "";
-    if (state === "interrupted" && !error) {
-      try {
-        const [dl] = await chrome.downloads.search({ id: delta.id });
-        error = (dl && dl.error) || "";
-      } catch (_) {}
-    }
+    try {
+      const [dl] = await chrome.downloads.search({ id: delta.id });
+      if (dl) {
+        if (dl.url) desiredFilenamesByUrl.delete(dl.url);
+        if (dl.finalUrl) desiredFilenamesByUrl.delete(dl.finalUrl);
+        if (state === "interrupted" && !error) error = dl.error || "";
+      }
+    } catch (_) {}
     await handleDirectDownloadEnd(delta.id, state, error);
   })();
 });
@@ -561,10 +867,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "CLEAR_TAB_MEDIA") {
     (async () => {
       await ensureStateLoaded();
+      probedDriveFiles.delete(msg.tabId);
       delete tabMedia[msg.tabId];
       persistTabMedia();
       updateBadge(msg.tabId);
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (msg.type === "ADD_DRIVE_FILES" && Array.isArray(msg.files)) {
+    (async () => {
+      await ensureStateLoaded();
+      await Promise.all(
+        msg.files.map((f) =>
+          f && f.fileId ? probeGoogleDriveFile(msg.tabId, f.fileId, f.titleHint || "", f.reqHeaders) : null
+        )
+      );
+      sendResponse({ items: tabMedia[msg.tabId] || [] });
     })();
     return true;
   }
@@ -611,8 +931,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         itemId: msg.itemId || "",
       };
 
-      chrome.downloads.download({ url: msg.url, filename, saveAs: false }, async (downloadId) => {
-        const errMsg = chrome.runtime.lastError && chrome.runtime.lastError.message;
+      startTrackedBrowserDownload(msg.url, filename, async (downloadId, errMsg) => {
         if (errMsg || !downloadId) {
           if (/SERVER_(FORBIDDEN|UNAUTHORIZED)/i.test(errMsg || "")) {
             // Rejected before a download item existed: go straight to the offscreen path
@@ -712,7 +1031,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const info = activeDownloads[msg.id];
     closeHeaderSession(msg.sid || (info && info.sid));
     const finalName = sanitizeFilename(msg.filename || (info && info.filename) || "video", msg.ext || "ts");
-    chrome.downloads.download({ url: msg.blobUrl, filename: finalName, saveAs: false }, () => {
+    startTrackedBrowserDownload(msg.blobUrl, finalName, () => {
       // Give browser time to start reading the blob URL before revoking
       setTimeout(() => {
         chrome.runtime.sendMessage({ type: "OFFSCREEN_REVOKE_URL", blobUrl: msg.blobUrl }, () => {
