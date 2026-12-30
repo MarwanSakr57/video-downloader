@@ -4,6 +4,7 @@ const filenameSection = document.getElementById("filenameSection");
 const filenameInput = document.getElementById("filenameInput");
 const mediaListEl = document.getElementById("mediaList");
 const emptyStateEl = document.getElementById("emptyState");
+const checkUpdateBtn = document.getElementById("checkUpdateBtn");
 const refreshBtn = document.getElementById("refreshBtn");
 const clearBtn = document.getElementById("clearBtn");
 const feedback = document.getElementById("feedback");
@@ -1167,32 +1168,56 @@ clearBtn.addEventListener("click", () => {
   });
 });
 
-async function checkAndRenderUpdateBanner() {
+async function checkAndRenderUpdateBanner(force = false) {
   if (!updateBanner) return;
+  if (force && checkUpdateBtn) {
+    checkUpdateBtn.disabled = true;
+    setFeedback("Checking for updates...");
+  }
   try {
     const info = await new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "CHECK_UPDATE" }, (resp) => {
+      chrome.runtime.sendMessage({ type: "CHECK_UPDATE", force }, (resp) => {
         void chrome.runtime.lastError;
         resolve(resp || { hasUpdate: false });
       });
     });
-    if (!info || !info.hasUpdate || !info.latestVersion) return;
 
-    const stored = await chrome.storage.local.get(["dismissedUpdateVersion"]);
-    if (stored && stored.dismissedUpdateVersion === info.latestVersion) return;
+    if (!info || !info.hasUpdate || !info.latestVersion) {
+      if (force) {
+        const cur = (info && info.currentVersion) || chrome.runtime.getManifest().version || "";
+        setFeedback(`You're up to date (v${cur}).`, "success");
+      }
+      return;
+    }
+
+    if (!force) {
+      const stored = await chrome.storage.local.get(["dismissedUpdateVersion"]);
+      if (stored && stored.dismissedUpdateVersion === info.latestVersion) return;
+    }
 
     updateText.textContent = `v${info.latestVersion} available`;
     updateLink.href = info.zipUrl || info.releaseUrl || "https://github.com/MarwanSakr57/video-downloader/releases/latest";
     updateBanner.classList.remove("hidden");
+    if (force) {
+      setFeedback(`Update v${info.latestVersion} is available!`, "success");
+    }
 
     dismissUpdateBtn.onclick = () => {
       updateBanner.classList.add("hidden");
       chrome.storage.local.set({ dismissedUpdateVersion: info.latestVersion }).catch(() => {});
     };
-  } catch (_) {}
+  } catch (_) {
+    if (force) setFeedback("Could not check for updates.", "error");
+  } finally {
+    if (force && checkUpdateBtn) checkUpdateBtn.disabled = false;
+  }
+}
+
+if (checkUpdateBtn) {
+  checkUpdateBtn.addEventListener("click", () => checkAndRenderUpdateBanner(true));
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   loadTabMedia(true);
-  checkAndRenderUpdateBanner();
+  checkAndRenderUpdateBanner(false);
 });
