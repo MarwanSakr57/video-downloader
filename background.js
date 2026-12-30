@@ -1832,19 +1832,137 @@ chrome.commands.onCommand.addListener(async (command) => {
     return;
   }
 
-  // Pick the most recently active video (matching NOW PLAYING), falling back to highest-ranked
-  const now = Date.now();
-  const recent = list.filter((m) => now - (m.lastActiveAt || m.detectedAt || 0) < 90000);
-  const item = (recent.length > 0 ? recent : list).reduce((best, cur) =>
-    (cur.lastActiveAt || cur.detectedAt || 0) > (best.lastActiveAt || best.detectedAt || 0) ? cur : best
-  );
+  // Try matching the exact <video> currently visible & playing on screen first (fixes TikTok preloading!)
+  let item = null;
+  let domNameHint = "";
+  try {
+    const isTikTok = /tiktok\.com/i.test(tab.url || "");
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: !isTikTok },
+      world: isTikTok ? "MAIN" : "ISOLATED",
+      func: () => {
+        let bestV = null;
+        let bestScore = -1;
+        for (const v of document.querySelectorAll("video")) {
+          const r = v.getBoundingClientRect();
+          const visW = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+          const visH = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+          const area = visW * visH;
+          if (area < 10000) continue;
+          const playing = !v.paused && !v.ended && v.readyState >= 2;
+          const dist = Math.abs((r.top + r.bottom) / 2 - window.innerHeight / 2);
+          const score = (playing ? 1e9 : 0) + area + Math.max(0, 500000 - dist * 500);
+          if (score > bestScore) {
+            bestScore = score;
+            bestV = v;
+          }
+        }
+        if (!bestV) return null;
+        const urls = [];
+        const addUrl = (u) => {
+          if (typeof u === "string" && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+        };
+        addUrl(bestV.currentSrc || bestV.src);
+        for (const s of bestV.querySelectorAll("source")) addUrl(s.src);
+
+        let videoId = "";
+        let author = "";
+        let desc = "";
+        if (/tiktok\.com$/i.test(location.hostname)) {
+          const inspect = (obj) => {
+            if (!obj || typeof obj !== "object") return false;
+            const it = obj.itemStruct || obj.item || obj.aweme || obj.data || obj;
+            if (!it || typeof it !== "object") return false;
+            const vid = it.video || (it.videoData && it.videoData.video);
+            if (vid && typeof vid === "object") {
+              addUrl(vid.playAddr);
+              addUrl(vid.downloadAddr);
+              if (Array.isArray(vid.playAddr)) vid.playAddr.forEach(addUrl);
+              if (vid.PlayAddr && Array.isArray(vid.PlayAddr.UrlList)) vid.PlayAddr.UrlList.forEach(addUrl);
+              if (Array.isArray(vid.bitrateInfo)) {
+                for (const b of vid.bitrateInfo) {
+                  if (b && b.PlayAddr && Array.isArray(b.PlayAddr.UrlList)) b.PlayAddr.UrlList.forEach(addUrl);
+                }
+              }
+            }
+            if (typeof it.id === "string" && /^\d{10,}$/.test(it.id) && !videoId) videoId = it.id;
+            if (it.author && typeof it.author === "object" && !author) author = it.author.uniqueId || it.author.nickname || "";
+            if (typeof it.desc === "string" && it.desc.trim() && !desc) desc = it.desc.trim();
+            return urls.length > 0 && Boolean(author);
+          };
+          let el = bestV;
+          for (let d = 0; d < 14 && el; d++, el = el.parentElement) {
+            if (el.id && !videoId) {
+              const m = el.id.match(/xgwrapper-\d+-(\d{10,})/);
+              if (m) videoId = m[1];
+            }
+            const fk = Object.keys(el).find(
+              (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$") || k.startsWith("__reactInternalInstance$")
+            );
+            if (!fk) continue;
+            let node = el[fk];
+            for (let h = 0; h < 30 && node; h++, node = node.return) {
+              const p = node.memoizedProps || node;
+              if (p && typeof p === "object") {
+                if (inspect(p)) break;
+                for (const k of ["data", "item", "itemInfo", "videoData", "aweme", "props"]) {
+                  if (p[k] && inspect(p[k])) break;
+                }
+              }
+              if (urls.length > 0 && author) break;
+            }
+            if (urls.length > 0 && author) break;
+          }
+        }
+        return { urls, videoId, author, desc, score: bestScore };
+      },
+    });
+    const bestDom = (res || [])
+      .map((e) => e && e.result)
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score)[0];
+    if (bestDom) {
+      const a = String(bestDom.author || "").replace(/^@+/, "").trim();
+      const d = String(bestDom.desc || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+      if (a && d && /[\p{L}\p{N}]{2,}/u.test(d)) domNameHint = `${a.slice(0, 28)} - ${d}`.slice(0, 85).trim();
+      else if (a) domNameHint = a.slice(0, 60).trim();
+      else if (d) domNameHint = d.slice(0, 80).trim();
+
+      if (bestDom.urls && bestDom.urls.length > 0) {
+        const urlPath = (u) => { try { return new URL(u).pathname; } catch (_) { return ""; } };
+        const exactSet = new Set(bestDom.urls);
+        const baseSet = new Set(bestDom.urls.map(cleanUrlBase));
+        const pathSet = new Set(bestDom.urls.map(urlPath).filter((p) => p.length > 20));
+        item =
+          list.find((m) => exactSet.has(m.url)) ||
+          list.find((m) => baseSet.has(cleanUrlBase(m.url))) ||
+          list.find((m) => pathSet.has(urlPath(m.url))) ||
+          null;
+      }
+      if (!item && bestDom.videoId) {
+        item = list.find((m) => m.url && m.url.includes(bestDom.videoId)) || null;
+      }
+    }
+  } catch (_) {}
+
+  // Fallback to most recently active video (for MSE blob: players)
+  if (!item) {
+    const now = Date.now();
+    const recent = list.filter((m) => now - (m.lastActiveAt || m.detectedAt || 0) < 90000);
+    item = (recent.length > 0 ? recent : list).reduce((best, cur) =>
+      (cur.lastActiveAt || cur.detectedAt || 0) > (best.lastActiveAt || best.detectedAt || 0) ? cur : best
+    );
+  }
 
   const rawTitle = (tab.title || "")
     .replace(/^\(\d+\)\s*/, "")
     .replace(/\s*-\s*Google Drive$/i, "")
     .replace(/\s*\|\s*Facebook$/i, "")
     .trim();
-  const baseName = item.nameHint || (rawTitle && !/^(facebook|instagram|reddit|x|tiktok|snapchat)$/i.test(rawTitle) ? rawTitle : "video");
+  const baseName =
+    domNameHint ||
+    item.nameHint ||
+    (rawTitle && !/^(facebook|instagram|reddit|x|tiktok(\s*[-–—|•·]\s*.*)?|snapchat)$/i.test(rawTitle) ? rawTitle : "video");
 
   chrome.action.setBadgeText({ tabId: tab.id, text: "↓" }).catch(() => {});
   setTimeout(() => updateBadge(tab.id), 1800);

@@ -201,56 +201,70 @@ function scanDomVideosInFrame() {
     };
   }
 
+  const cleanText = (s) =>
+    String(s || "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s*\.\.\.\s*(see more|more)$/i, "")
+      .replace(/\s*(see more|less)$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const isUiNoise = (s) => {
+    if (!s || s.length < 2) return true;
+    if (
+      /^(facebook|watch|reels?|instagram|reddit|tiktok|snapchat|spotlight|play|pause|mute|unmute|audio|audio is muted|video|like|comment|share|save|follow|following|join|sponsored|promoted|suggested for you|most relevant|all reactions:?|live|original audio|see more|see less|more|hide|close|back|next|previous|verified|verified account|for you|explore|\d+\s*[smhdw]|\d+:\d+(\s*\/\s*\d+:\d+)?|[\d.,]+[km]?\s*(mins?|hrs?|hours?|days?|weeks?|views?|likes?|comments?|shares?|upvotes?))$/i.test(
+        s
+      )
+    ) {
+      return true;
+    }
+    if (!/\s/.test(s) && s.length >= 16 && /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s)) {
+      return true;
+    }
+    return false;
+  };
+
+  function formatAuthorAndCaption(author, caption) {
+    const a = cleanText(author).replace(/^@+/, "").trim();
+    const c = cleanText(caption).trim();
+    const hasReadable = (s) => /[\p{L}\p{N}]{2,}/u.test(s);
+    const aOk = a && !isUiNoise(a) && hasReadable(a);
+    const cOk = c && !isUiNoise(c) && hasReadable(c);
+    if (aOk && cOk) {
+      if (c.toLowerCase().startsWith(a.toLowerCase())) return c.slice(0, 85).trim();
+      return `${a.slice(0, 28)} - ${c}`.slice(0, 85).trim();
+    }
+    if (aOk) return a.slice(0, 60).trim();
+    if (cOk) return c.slice(0, 80).trim();
+    return "";
+  }
+
   function extractCaptionForVideo(v) {
-    const cleanText = (s) =>
-      String(s || "")
-        .replace(/[\r\n\t]+/g, " ")
-        .replace(/\s*\.\.\.\s*(see more|more)$/i, "")
-        .replace(/\s*(see more|less)$/i, "")
-        .replace(/\s+/g, " ")
-        .trim();
+    const trimLabel = (s) => s.slice(0, 85).trim();
 
-    const isUiNoise = (s) => {
-      if (!s || s.length < 3) return true;
-      if (
-        /^(facebook|watch|reels?|instagram|reddit|tiktok|snapchat|spotlight|play|pause|mute|unmute|audio|audio is muted|video|like|comment|share|save|follow|following|join|sponsored|promoted|suggested for you|most relevant|all reactions:?|live|original audio|see more|see less|more|hide|close|back|next|previous|verified|verified account|\d+\s*[smhdw]|\d+:\d+(\s*\/\s*\d+:\d+)?|[\d.,]+[km]?\s*(mins?|hrs?|hours?|days?|weeks?|views?|likes?|comments?|shares?|upvotes?))$/i.test(
-          s
-        )
-      ) {
-        return true;
-      }
-      // Reject random opaque tokens with no spaces (e.g. CDN IDs or obfuscated timestamps)
-      if (!/\s/.test(s) && s.length >= 16 && /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s)) {
-        return true;
-      }
-      return false;
-    };
-
-    const trimLabel = (s) => s.slice(0, 75).trim();
-
-    // --- Site-specific high-accuracy extractors ---
+    // --- Site-specific high-accuracy extractors (Author + Caption) ---
 
     // 1. Reddit (Shreddit web components + classic/new Reddit)
     if (host.includes("reddit.com")) {
       const post = closestDeep(v, 'shreddit-post, [data-testid="post-container"], article');
       if (post) {
-        const attrTitle = cleanText(post.getAttribute && post.getAttribute("post-title"));
-        if (!isUiNoise(attrTitle)) return trimLabel(attrTitle);
-        for (const sel of ['[slot="title"]', 'a[slot="full-post-link"]', 'h1', 'h3']) {
-          const n = post.querySelector(sel);
-          const t = cleanText(n && n.textContent);
-          if (!isUiNoise(t)) return trimLabel(t);
+        let title = cleanText(post.getAttribute && post.getAttribute("post-title"));
+        if (isUiNoise(title)) {
+          for (const sel of ['[slot="title"]', 'a[slot="full-post-link"]', 'h1', 'h3']) {
+            const n = post.querySelector(sel);
+            const t = cleanText(n && n.textContent);
+            if (!isUiNoise(t)) { title = t; break; }
+          }
         }
         const author = cleanText(post.getAttribute && post.getAttribute("author"));
-        const sub = cleanText(post.getAttribute && post.getAttribute("subreddit-prefixed-name"));
-        if (!isUiNoise(author)) return trimLabel(sub ? `${author} (${sub})` : author);
+        const combined = formatAuthorAndCaption(author, title);
+        if (combined) return combined;
       }
     }
 
     // 2. Instagram (Feed posts, Reels, Stories)
     if (host.includes("instagram.com")) {
       let igBox = closestDeep(v, 'article, [role="dialog"], section, main');
-      // For Reels feed, walk up to the individual reel slide container (not the entire feed)
       if (!igBox || igBox.tagName === "MAIN" || igBox.tagName === "SECTION") {
         let el = v;
         for (let d = 0; d < 10 && el; d++) {
@@ -263,21 +277,24 @@ function scanDomVideosInFrame() {
         if (el && el !== v) igBox = el;
       }
       if (igBox) {
-        // Caption first: h1 or multi-word span/div[dir="auto"] outside nav/header/buttons
-        for (const sel of ['h1', 'span[dir="auto"]', 'div[dir="auto"]']) {
-          for (const n of igBox.querySelectorAll(sel)) {
-            if (n.closest("video, header, nav, button, [role='button']")) continue;
-            const t = cleanText(n.textContent);
-            if (!isUiNoise(t) && t.length >= 6 && /\s/.test(t)) return trimLabel(t);
-          }
-        }
-        // Poster username fallback (first profile link like /username/)
+        let author = "";
         for (const a of igBox.querySelectorAll('a[href^="/"]')) {
           const href = a.getAttribute("href") || "";
           if (/^\/(explore|reels?|p|direct|accounts|stories|tags|audio)\b/i.test(href)) continue;
           const t = cleanText(a.textContent);
-          if (!isUiNoise(t) && t.length >= 2) return trimLabel(t);
+          if (!isUiNoise(t) && t.length >= 2) { author = t; break; }
         }
+        let caption = "";
+        for (const sel of ['h1', 'span[dir="auto"]', 'div[dir="auto"]']) {
+          for (const n of igBox.querySelectorAll(sel)) {
+            if (n.closest("video, header, nav, button, [role='button']")) continue;
+            const t = cleanText(n.textContent);
+            if (!isUiNoise(t) && t.length >= 6 && /\s/.test(t)) { caption = t; break; }
+          }
+          if (caption) break;
+        }
+        const combined = formatAuthorAndCaption(author, caption);
+        if (combined) return combined;
       }
     }
 
@@ -285,28 +302,56 @@ function scanDomVideosInFrame() {
     if (host.includes("x.com") || host.includes("twitter.com")) {
       const tweet = closestDeep(v, 'article[data-testid="tweet"], article');
       if (tweet) {
-        const txt = tweet.querySelector('[data-testid="tweetText"]');
-        const t = cleanText(txt && txt.textContent);
-        if (!isUiNoise(t)) return trimLabel(t);
-        const user = tweet.querySelector('[data-testid="User-Name"] span');
-        const u = cleanText(user && user.textContent);
-        if (!isUiNoise(u)) return trimLabel(u);
+        const userEl = tweet.querySelector('[data-testid="User-Name"] span');
+        const txtEl = tweet.querySelector('[data-testid="tweetText"]');
+        const combined = formatAuthorAndCaption(userEl && userEl.textContent, txtEl && txtEl.textContent);
+        if (combined) return combined;
       }
     }
 
-    // 4. TikTok
+    // 4. TikTok (For You feed, Following, Profile modal, /video/ page)
     if (host.includes("tiktok.com")) {
-      const item = closestDeep(v, '[data-e2e="recommend-list-item-container"], [data-e2e="browse-video"], article');
-      if (item) {
-        for (const sel of ['[data-e2e="video-desc"]', '[data-e2e="browse-video-desc"]', '[data-e2e="video-author-uniqueid"]', '[data-e2e="browse-username"]']) {
-          const n = item.querySelector(sel);
-          const t = cleanText(n && n.textContent);
-          if (!isUiNoise(t)) return trimLabel(t);
+      let item = closestDeep(
+        v,
+        '[data-e2e="recommend-list-item-container"], [data-e2e="browse-video"], article, [data-scroll-index]'
+      );
+      if (!item) {
+        let el = v.parentElement;
+        for (let d = 0; d < 10 && el; d++) {
+          if (el.querySelectorAll && el.querySelectorAll("video").length > 1) break;
+          item = el;
+          el = el.parentElement;
         }
       }
+      if (item) {
+        let author = "";
+        for (const sel of [
+          '[data-e2e="video-author-uniqueid"]',
+          '[data-e2e="browse-username"]',
+          'h3[data-e2e*="author"]',
+          'a[href^="/@"]',
+        ]) {
+          const n = item.querySelector(sel);
+          if (!n) continue;
+          let t = cleanText(n.textContent);
+          if (!t && n.getAttribute("href")) {
+            const hm = n.getAttribute("href").match(/^\/@([^/?#]+)/);
+            if (hm) t = hm[1];
+          }
+          if (!isUiNoise(t)) { author = t; break; }
+        }
+        let caption = "";
+        for (const sel of ['[data-e2e="video-desc"]', '[data-e2e="browse-video-desc"]', 'h1']) {
+          const n = item.querySelector(sel);
+          const t = cleanText(n && n.textContent);
+          if (!isUiNoise(t)) { caption = t; break; }
+        }
+        const combined = formatAuthorAndCaption(author, caption);
+        if (combined) return combined;
+      }
     }
 
-    // 5. Facebook & general embed sites (Caption -> Poster -> Group/Heading)
+    // 5. Facebook & general embed sites (Author + Caption)
     let container = closestDeep(
       v,
       '[role="article"], article, shreddit-post, [role="dialog"], [data-pagelet*="FeedUnit"], [data-pagelet*="Watch"], [data-pagelet*="Reel"]'
@@ -326,6 +371,7 @@ function scanDomVideosInFrame() {
       const postTitleAttr = cleanText(container.getAttribute && container.getAttribute("post-title"));
       if (!isUiNoise(postTitleAttr)) return trimLabel(postTitleAttr);
 
+      let caption = "";
       const captionSelectors = [
         '[data-ad-preview="message"]',
         '[data-ad-comet-preview="message"]',
@@ -338,26 +384,28 @@ function scanDomVideosInFrame() {
         for (const n of container.querySelectorAll(sel)) {
           if (n.closest("video") || n.querySelector("video")) continue;
           const t = cleanText(n.textContent);
-          if (!isUiNoise(t) && t.length >= 5) return trimLabel(t);
+          if (!isUiNoise(t) && t.length >= 5) { caption = t; break; }
+        }
+        if (caption) break;
+      }
+      if (!caption) {
+        for (const n of container.querySelectorAll('div[dir="auto"], span[dir="auto"], p')) {
+          if (
+            n.closest("video") ||
+            n.querySelector("video") ||
+            n.closest("h1, h2, h3, h4, button, nav, a, [role='button'], [aria-label*='Comment' i]")
+          ) {
+            continue;
+          }
+          const t = cleanText(n.textContent);
+          if (!isUiNoise(t) && t.length >= 8 && /\s/.test(t)) {
+            caption = t;
+            break;
+          }
         }
       }
 
-      // Body caption text (div/span[dir="auto"] NOT inside headings, links, buttons, or comments)
-      for (const n of container.querySelectorAll('div[dir="auto"], span[dir="auto"], p')) {
-        if (
-          n.closest("video") ||
-          n.querySelector("video") ||
-          n.closest("h1, h2, h3, h4, button, nav, a, [role='button'], [aria-label*='Comment' i]")
-        ) {
-          continue;
-        }
-        const t = cleanText(n.textContent);
-        if (!isUiNoise(t) && t.length >= 8 && /\s/.test(t)) {
-          return trimLabel(t);
-        }
-      }
-
-      // Poster / author name -> Group / heading fallback
+      let author = "";
       const authorSelectors = [
         '[data-testid="User-Name"]',
         'h3 a[role="link"]',
@@ -373,9 +421,13 @@ function scanDomVideosInFrame() {
         for (const n of container.querySelectorAll(sel)) {
           if (n.closest("video") || n.closest("[aria-label*='Comment' i]")) continue;
           const t = cleanText(n.textContent);
-          if (!isUiNoise(t)) return trimLabel(t);
+          if (!isUiNoise(t)) { author = t; break; }
         }
+        if (author) break;
       }
+
+      const combined = formatAuthorAndCaption(author, caption);
+      if (combined) return combined;
     }
 
     for (const attr of [v.getAttribute("aria-label"), v.title]) {
@@ -390,30 +442,59 @@ function scanDomVideosInFrame() {
 
   for (const v of videos) {
     if (v.mediaKeys) hasDrm = true;
+    const videoUrls = [];
     const src = v.currentSrc || v.src || "";
     if (/^https?:\/\//i.test(src)) {
+      videoUrls.push(src);
       found.push({ url: src, mime: "video/mp4", reqHeaders: headersFor(src, v) });
     }
     const sources = Array.from(v.querySelectorAll("source"));
     for (const s of sources) {
       if (s.src && /^https?:\/\//i.test(s.src)) {
+        videoUrls.push(s.src);
         found.push({ url: s.src, mime: s.type || "video/mp4", reqHeaders: headersFor(s.src, v) });
       }
     }
 
-    // Score each <video> to identify which one the user is currently watching on screen
+    // Score each <video> to identify which one the user is currently watching on screen.
+    // Must actually be visible in the viewport (prevents off-screen preloaded TikTok/Reels videos winning).
     const rect = v.getBoundingClientRect();
     const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
     const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
     const visibleArea = visW * visH;
-    const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
-    const score = (isPlaying ? 1e9 : 0) + visibleArea;
+    if (visibleArea < 10000) continue;
 
-    if (score > bestScore && (isPlaying || visibleArea > 10000)) {
+    const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+    const centerY = (rect.top + rect.bottom) / 2;
+    const distFromCenter = Math.abs(centerY - window.innerHeight / 2);
+    const centerBonus = Math.max(0, 500000 - distFromCenter * 500);
+    const score = (isPlaying ? 1e9 : 0) + visibleArea + centerBonus;
+
+    if (score > bestScore) {
       bestScore = score;
+      let videoId = "";
+      const xgWrap = closestDeep(v, '[id^="xgwrapper-"]');
+      if (xgWrap && xgWrap.id) {
+        const xm = xgWrap.id.match(/xgwrapper-\d+-(\d{10,})/);
+        if (xm) videoId = xm[1];
+      }
+      if (!videoId) {
+        const itemContainer = closestDeep(v, '[data-e2e="recommend-list-item-container"], [data-e2e="browse-video"], article');
+        if (itemContainer) {
+          const vidLink = itemContainer.querySelector('a[href*="/video/"]');
+          const m = vidLink && (vidLink.getAttribute("href") || "").match(/\/video\/(\d+)/);
+          if (m) videoId = m[1];
+        }
+      }
+      if (!videoId) {
+        const pm = location.pathname.match(/\/video\/(\d+)/);
+        if (pm) videoId = pm[1];
+      }
       activeVideo = {
         playing: isPlaying,
         caption: extractCaptionForVideo(v),
+        urls: videoUrls,
+        videoId,
         width: v.videoWidth || 0,
         height: v.videoHeight || 0,
         duration: Number.isFinite(v.duration) ? Math.round(v.duration) : 0,
@@ -457,28 +538,65 @@ function renderList() {
     currentItems.length === 1 ? "1 video detected" : `${currentItems.length} videos detected`
   );
 
-  // Identify the video the user is actively watching (most recently streaming chunk + DOM match)
+  // Identify the video the user is actively watching:
+  // 1) Exact or base-URL match against the on-screen <video> element's src (fixes TikTok preloading next video!)
+  // 2) Video ID match if present in URL
+  // 3) Fallback to most recently active stream + height match (for MSE blob: players)
   let nowPlayingId = null;
   if (currentItems.length > 0) {
-    const now = Date.now();
-    const recent = currentItems.filter((it) => now - (it.lastActiveAt || it.detectedAt || 0) < 90000);
-    const pool = recent.length > 0 ? recent : currentItems;
-    let bestItem = null;
-    let bestScore = -1;
-    for (const it of pool) {
-      const recency = it.lastActiveAt || it.detectedAt || 0;
-      const itemHeight = it.height || (it.variants && it.variants[0] && it.variants[0].height) || 0;
-      const heightBonus =
-        activeVideoInfo && activeVideoInfo.height && itemHeight === activeVideoInfo.height ? 5000 : 0;
-      const audioBonus = it.audioUrl || it.muxed !== false ? 1000 : 0;
-      const score = recency + heightBonus + audioBonus;
-      if (score > bestScore) {
-        bestScore = score;
-        bestItem = it;
+    const urlBase = (u) => {
+      try {
+        const p = new URL(u);
+        return `${p.origin}${p.pathname}`;
+      } catch (_) {
+        return u;
       }
+    };
+    const urlPath = (u) => {
+      try {
+        return new URL(u).pathname;
+      } catch (_) {
+        return "";
+      }
+    };
+
+    if (activeVideoInfo && Array.isArray(activeVideoInfo.urls) && activeVideoInfo.urls.length > 0) {
+      const exactSet = new Set(activeVideoInfo.urls);
+      const baseSet = new Set(activeVideoInfo.urls.map(urlBase));
+      const pathSet = new Set(activeVideoInfo.urls.map(urlPath).filter((p) => p.length > 20));
+      const directMatch =
+        currentItems.find((it) => exactSet.has(it.url)) ||
+        currentItems.find((it) => baseSet.has(urlBase(it.url))) ||
+        currentItems.find((it) => pathSet.has(urlPath(it.url)));
+      if (directMatch) nowPlayingId = directMatch.id;
     }
-    if (bestItem && (activeVideoInfo || currentItems.length >= 1)) {
-      nowPlayingId = bestItem.id;
+
+    if (!nowPlayingId && activeVideoInfo && activeVideoInfo.videoId) {
+      const idMatch = currentItems.find((it) => it.url && it.url.includes(activeVideoInfo.videoId));
+      if (idMatch) nowPlayingId = idMatch.id;
+    }
+
+    if (!nowPlayingId) {
+      const now = Date.now();
+      const recent = currentItems.filter((it) => now - (it.lastActiveAt || it.detectedAt || 0) < 90000);
+      const pool = recent.length > 0 ? recent : currentItems;
+      let bestItem = null;
+      let bestScore = -1;
+      for (const it of pool) {
+        const recency = it.lastActiveAt || it.detectedAt || 0;
+        const itemHeight = it.height || (it.variants && it.variants[0] && it.variants[0].height) || 0;
+        const heightBonus =
+          activeVideoInfo && activeVideoInfo.height && itemHeight === activeVideoInfo.height ? 5000 : 0;
+        const audioBonus = it.audioUrl || it.muxed !== false ? 1000 : 0;
+        const score = recency + heightBonus + audioBonus;
+        if (score > bestScore) {
+          bestScore = score;
+          bestItem = it;
+        }
+      }
+      if (bestItem && (activeVideoInfo || currentItems.length >= 1)) {
+        nowPlayingId = bestItem.id;
+      }
     }
   }
 
@@ -748,6 +866,100 @@ async function copyToClipboard(text, btn, doneLabel) {
   }
 }
 
+// Runs in world: "MAIN" on TikTok so we can read the exact stream URLs, username, and caption
+// directly from the on-screen <video>'s React Fiber / xgplayer props (solves blob: + preloading!).
+function probeActiveTikTokMainWorld() {
+  if (!/tiktok\.com$/i.test(location.hostname)) return null;
+  let bestV = null;
+  let bestScore = -1;
+  for (const v of document.querySelectorAll("video")) {
+    const r = v.getBoundingClientRect();
+    const visW = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+    const visH = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+    const area = visW * visH;
+    if (area < 10000) continue;
+    const playing = !v.paused && !v.ended && v.readyState >= 2;
+    const dist = Math.abs((r.top + r.bottom) / 2 - window.innerHeight / 2);
+    const score = (playing ? 1e9 : 0) + area + Math.max(0, 500000 - dist * 500);
+    if (score > bestScore) {
+      bestScore = score;
+      bestV = v;
+    }
+  }
+  if (!bestV) return null;
+
+  const urls = [];
+  const addUrl = (u) => {
+    if (typeof u === "string" && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+  };
+  let videoId = "";
+  let author = "";
+  let desc = "";
+
+  function inspectCandidate(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    const item = obj.itemStruct || obj.item || obj.aweme || obj.data || obj;
+    if (!item || typeof item !== "object") return false;
+    const vid = item.video || (item.videoData && item.videoData.video);
+    if (vid && typeof vid === "object") {
+      addUrl(vid.playAddr);
+      addUrl(vid.downloadAddr);
+      if (Array.isArray(vid.playAddr)) vid.playAddr.forEach(addUrl);
+      if (vid.PlayAddr && Array.isArray(vid.PlayAddr.UrlList)) vid.PlayAddr.UrlList.forEach(addUrl);
+      if (Array.isArray(vid.bitrateInfo)) {
+        for (const b of vid.bitrateInfo) {
+          if (b && b.PlayAddr && Array.isArray(b.PlayAddr.UrlList)) b.PlayAddr.UrlList.forEach(addUrl);
+        }
+      }
+    }
+    if (typeof item.id === "string" && /^\d{10,}$/.test(item.id) && !videoId) videoId = item.id;
+    if (item.author && typeof item.author === "object" && !author) {
+      author = item.author.uniqueId || item.author.nickname || "";
+    } else if (typeof item.author === "string" && !author) {
+      author = item.author;
+    }
+    if (typeof item.desc === "string" && item.desc.trim() && !desc) desc = item.desc.trim();
+    return urls.length > 0 && (Boolean(author) || Boolean(desc));
+  }
+
+  // Walk DOM ancestors -> React Fiber chain (bounded to avoid slow traversal)
+  let el = bestV;
+  for (let depth = 0; depth < 14 && el; depth++, el = el.parentElement) {
+    if (el.id && !videoId) {
+      const m = el.id.match(/xgwrapper-\d+-(\d{10,})/);
+      if (m) videoId = m[1];
+    }
+    const fiberKey = Object.keys(el).find(
+      (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$") || k.startsWith("__reactInternalInstance$")
+    );
+    if (!fiberKey) continue;
+    let node = el[fiberKey];
+    for (let hops = 0; hops < 30 && node; hops++) {
+      const props = node.memoizedProps || node;
+      if (props && typeof props === "object") {
+        if (inspectCandidate(props)) break;
+        for (const key of ["data", "item", "itemInfo", "videoData", "aweme", "props"]) {
+          if (props[key] && inspectCandidate(props[key])) break;
+        }
+      }
+      if (urls.length > 0 && author) break;
+      node = node.return;
+    }
+    if (urls.length > 0 && author) break;
+  }
+
+  return {
+    playing: !bestV.paused && !bestV.ended && bestV.readyState >= 2,
+    urls,
+    videoId,
+    author,
+    desc,
+    width: bestV.videoWidth || 0,
+    height: bestV.videoHeight || 0,
+    score: bestScore,
+  };
+}
+
 async function loadTabMedia(prefillName = false) {
   setFeedback("");
   drmDetectedOnPage = false;
@@ -829,6 +1041,43 @@ async function loadTabMedia(prefillName = false) {
       }
 
       activeVideoInfo = bestActiveVideo;
+
+      // On TikTok, <video> uses a blob: URL and preloads the next video underneath;
+      // read the exact active video's playAddr + author + desc from React Fiber in MAIN world!
+      if (/tiktok\.com/i.test(tab.url || "")) {
+        try {
+          const ttRes = await chrome.scripting.executeScript({
+            target: { tabId: activeTabId },
+            world: "MAIN",
+            func: probeActiveTikTokMainWorld,
+          });
+          const tt = ttRes && ttRes[0] && ttRes[0].result;
+          if (tt) {
+            const cleanPart = (s) => String(s || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+            const hasReadable = (s) => /[\p{L}\p{N}]{2,}/u.test(s);
+            const a = cleanPart(tt.author).replace(/^@+/, "");
+            const d = cleanPart(tt.desc);
+            let combinedCaption = "";
+            if (a && hasReadable(a) && d && hasReadable(d)) {
+              combinedCaption = `${a.slice(0, 28)} - ${d}`.slice(0, 85).trim();
+            } else if (a && hasReadable(a)) {
+              combinedCaption = a.slice(0, 60).trim();
+            } else if (d && hasReadable(d)) {
+              combinedCaption = d.slice(0, 80).trim();
+            }
+            activeVideoInfo = {
+              ...(activeVideoInfo || {}),
+              playing: tt.playing,
+              urls: [...new Set([...(tt.urls || []), ...((activeVideoInfo && activeVideoInfo.urls) || [])])],
+              videoId: tt.videoId || (activeVideoInfo && activeVideoInfo.videoId) || "",
+              caption: combinedCaption || (activeVideoInfo && activeVideoInfo.caption) || "",
+              width: tt.width || (activeVideoInfo && activeVideoInfo.width) || 0,
+              height: tt.height || (activeVideoInfo && activeVideoInfo.height) || 0,
+            };
+          }
+        } catch (_) {}
+      }
+
       if (directUrls.length > 0) {
         const merged = await new Promise((resolve) => {
           chrome.runtime.sendMessage(
