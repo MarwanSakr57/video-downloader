@@ -1478,6 +1478,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "CHECK_UPDATE") {
+    checkForGithubUpdate(Boolean(msg.force)).then(
+      (info) => sendResponse(info),
+      () => sendResponse({ hasUpdate: false })
+    );
+    return true;
+  }
+
   if (msg.type === "CLEAR_TAB_MEDIA") {
     (async () => {
       await ensureStateLoaded();
@@ -1815,6 +1823,78 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     );
   }
 });
+
+// ---------------------------------------------------------------------------
+// Unpacked build update notifier (checks GitHub Releases at most once / 24h)
+// ---------------------------------------------------------------------------
+const GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/MarwanSakr57/video-downloader/releases/latest";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function isNewerVersion(latest, current) {
+  const a = String(latest || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const b = String(current || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x > y) return true;
+    if (x < y) return false;
+  }
+  return false;
+}
+
+async function checkForGithubUpdate(force = false) {
+  const currentVersion = chrome.runtime.getManifest().version || "0.0.0";
+  let cached = null;
+  try {
+    const res = await chrome.storage.local.get(["updateCheckCache"]);
+    cached = res && res.updateCheckCache ? res.updateCheckCache : null;
+  } catch (_) {}
+
+  if (!force && cached && Date.now() - (cached.checkedAt || 0) < UPDATE_CHECK_INTERVAL_MS) {
+    return {
+      hasUpdate: isNewerVersion(cached.latestVersion, currentVersion),
+      currentVersion,
+      latestVersion: cached.latestVersion || currentVersion,
+      releaseUrl: cached.releaseUrl || "",
+      zipUrl: cached.zipUrl || "",
+    };
+  }
+
+  try {
+    const res = await fetch(GITHUB_LATEST_RELEASE_API, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const latestVersion = String(data.tag_name || "").replace(/^v/i, "").trim();
+    const releaseUrl = data.html_url || "https://github.com/MarwanSakr57/video-downloader/releases/latest";
+    const zipAsset = Array.isArray(data.assets)
+      ? data.assets.find((a) => a && typeof a.browser_download_url === "string" && a.name && a.name.endsWith(".zip"))
+      : null;
+    const zipUrl = zipAsset ? zipAsset.browser_download_url : releaseUrl;
+
+    const record = { checkedAt: Date.now(), latestVersion, releaseUrl, zipUrl };
+    chrome.storage.local.set({ updateCheckCache: record }).catch(() => {});
+
+    return {
+      hasUpdate: isNewerVersion(latestVersion, currentVersion),
+      currentVersion,
+      latestVersion: latestVersion || currentVersion,
+      releaseUrl,
+      zipUrl,
+    };
+  } catch (_) {
+    // Offline or rate-limited: fall back to cached result if any
+    return {
+      hasUpdate: cached ? isNewerVersion(cached.latestVersion, currentVersion) : false,
+      currentVersion,
+      latestVersion: (cached && cached.latestVersion) || currentVersion,
+      releaseUrl: (cached && cached.releaseUrl) || "",
+      zipUrl: (cached && cached.zipUrl) || "",
+    };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Keyboard shortcut (Alt+V): quick-download the active / top video on the tab

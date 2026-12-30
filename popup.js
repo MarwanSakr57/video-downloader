@@ -7,6 +7,10 @@ const emptyStateEl = document.getElementById("emptyState");
 const refreshBtn = document.getElementById("refreshBtn");
 const clearBtn = document.getElementById("clearBtn");
 const feedback = document.getElementById("feedback");
+const updateBanner = document.getElementById("updateBanner");
+const updateText = document.getElementById("updateText");
+const updateLink = document.getElementById("updateLink");
+const dismissUpdateBtn = document.getElementById("dismissUpdateBtn");
 
 let activeTabId = null;
 let currentItems = [];
@@ -1163,6 +1167,32 @@ clearBtn.addEventListener("click", () => {
   });
 });
 
+async function checkAndRenderUpdateBanner() {
+  if (!updateBanner) return;
+  try {
+    const info = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: "CHECK_UPDATE" }, (resp) => {
+        void chrome.runtime.lastError;
+        resolve(resp || { hasUpdate: false });
+      });
+    });
+    if (!info || !info.hasUpdate || !info.latestVersion) return;
+
+    const stored = await chrome.storage.local.get(["dismissedUpdateVersion"]);
+    if (stored && stored.dismissedUpdateVersion === info.latestVersion) return;
+
+    updateText.textContent = `v${info.latestVersion} available`;
+    updateLink.href = info.zipUrl || info.releaseUrl || "https://github.com/MarwanSakr57/video-downloader/releases/latest";
+    updateBanner.classList.remove("hidden");
+
+    dismissUpdateBtn.onclick = () => {
+      updateBanner.classList.add("hidden");
+      chrome.storage.local.set({ dismissedUpdateVersion: info.latestVersion }).catch(() => {});
+    };
+  } catch (_) {}
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   loadTabMedia(true);
+  checkAndRenderUpdateBanner();
 });

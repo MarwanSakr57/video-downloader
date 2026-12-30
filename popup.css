@@ -147,6 +147,61 @@ body {
   box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.14), rgba(249, 115, 22, 0.14));
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  font-size: 11.5px;
+}
+
+.update-banner.hidden {
+  display: none;
+}
+
+.update-text {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.update-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #e11d48, #f97316);
+  color: #ffffff;
+  text-decoration: none;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.update-btn:hover {
+  filter: brightness(1.08);
+}
+
+.update-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.update-close:hover {
+  color: var(--text);
+}
+
 .status-box[data-state="empty"] {
   background: var(--warn-bg);
   border-color: rgba(245, 158, 11, 0.28);
